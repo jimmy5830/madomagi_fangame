@@ -1,10 +1,21 @@
-# Common: protocol definitions and lock-free primitives shared by Client and Server.
-add_library(Common STATIC
-    include/Common/Protocol.h
-    include/Common/Packets.h
-    include/Common/SpscRingBuffer.h
-    src/Protocol.cpp)
+# Common: protocol, math, collision and class definitions shared by Client and Server.
+set(COMMON_SOURCES
+    # Core
+    include/Common/Core/SpscRingBuffer.h
+    # Net
+    include/Common/Net/Protocol.h
+    include/Common/Net/Packets.h
+    src/Net/Protocol.cpp
+    # Math
+    include/Common/Math/MathTypes.h
+    # Collision
+    include/Common/Collision/Shapes.h
+    include/Common/Collision/Intersect.h
+    src/Collision/Intersect.cpp
+    # Game
+    include/Common/Game/CombatClass.h)
 
+add_library(Common STATIC ${COMMON_SOURCES})
 add_library(Project::Common ALIAS Common)
 
 target_include_directories(Common PUBLIC
@@ -12,4 +23,5 @@ target_include_directories(Common PUBLIC
 
 target_link_libraries(Common PUBLIC project_options)
 
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${COMMON_SOURCES})
 set_target_properties(Common PROPERTIES FOLDER "Engine")

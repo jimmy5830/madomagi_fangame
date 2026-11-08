@@ -52,13 +52,15 @@ endif()
 # ---------------------------------------------------------------------------
 # Modules
 # ---------------------------------------------------------------------------
-add_subdirectory(Common)
-add_subdirectory(Server)
-add_subdirectory(Client)
-
 if(PROJECT_BUILD_TESTS)
     enable_testing()
-    add_subdirectory(Common/tests)
 endif()
+
+add_subdirectory(Common)
+if(PROJECT_BUILD_TESTS)
+    add_subdirectory(Common/tests) # defines TestHarness used by Server/tests
+endif()
+add_subdirectory(Server)
+add_subdirectory(Client)
 
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT Server)

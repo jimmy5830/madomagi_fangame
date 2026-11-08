@@ -1,7 +1,6 @@
 // Server entry point (stub). The IOCP engine, session pool and GameRoom come next.
 
-#include "Common/Packets.h"
-#include "Common/Protocol.h"
+#include "Common/Net/Protocol.h"
 
 #include <cstdio>
 #include <thread>

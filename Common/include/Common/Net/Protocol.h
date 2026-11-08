@@ -33,18 +33,24 @@ enum class PacketId : std::uint16_t
     None = 0,
 
     // Client -> Server : 1000 range
-    C2S_Login = 1000,
+    C2S_Begin = 1000,
+    C2S_Login = C2S_Begin, // carries the selected ClassType
     C2S_MoveInput,
-    C2S_CastSpell,
+    C2S_FireArrow,         // Frost Archer primary attack
+    C2S_SwordSlash,        // Lightning Swordsman primary attack
     C2S_Ping,
+    C2S_End,               // sentinel, not a real packet
 
     // Server -> Client : 2000 range
-    S2C_LoginResult = 2000,
-    S2C_PlayerState,
-    S2C_SpellHit,
+    S2C_Begin = 2000,
+    S2C_LoginResult = S2C_Begin,
+    S2C_PlayerSpawn,       // another player entered the room (with class)
+    S2C_PlayerState,       // authoritative transform tick
+    S2C_ArrowHit,          // validated projectile impact
+    S2C_SlashHit,          // validated OBB slash hit
+    S2C_ChainLightning,    // octree-resolved chain jumps after a slash hit
     S2C_Pong,
-
-    Max
+    S2C_End,               // sentinel, not a real packet
 };
 
 enum class ParseResult : std::uint8_t
@@ -61,10 +67,10 @@ enum class ParseResult : std::uint8_t
 
 [[nodiscard]] constexpr bool IsValidPacketId(std::uint16_t id) noexcept
 {
-    return (id >= static_cast<std::uint16_t>(PacketId::C2S_Login) &&
-            id <= static_cast<std::uint16_t>(PacketId::C2S_Ping)) ||
-           (id >= static_cast<std::uint16_t>(PacketId::S2C_LoginResult) &&
-            id <= static_cast<std::uint16_t>(PacketId::S2C_Pong));
+    return (id >= static_cast<std::uint16_t>(PacketId::C2S_Begin) &&
+            id < static_cast<std::uint16_t>(PacketId::C2S_End)) ||
+           (id >= static_cast<std::uint16_t>(PacketId::S2C_Begin) &&
+            id < static_cast<std::uint16_t>(PacketId::S2C_End));
 }
 
 } // namespace net

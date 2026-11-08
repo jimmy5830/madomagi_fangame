@@ -1,10 +1,22 @@
-# Dedicated server: WinSock2 + IOCP room server.
-add_executable(Server
-    src/main.cpp)
+# Dedicated server: WinSock2 + IOCP room server with authoritative, class-specific hit validation.
 
-target_link_libraries(Server PRIVATE
-    Project::Common
-    ws2_32
-    mswsock)
+# Server logic lives in a library so tests can link it without the executable entry point.
+set(SERVER_CORE_SOURCES
+    # Game / Combat
+    src/Game/Combat/HitValidator.h
+    src/Game/Combat/HitValidator.cpp)
 
-set_target_properties(Server PROPERTIES FOLDER "Apps")
+add_library(ServerCore STATIC ${SERVER_CORE_SOURCES})
+add_library(Project::ServerCore ALIAS ServerCore)
+target_include_directories(ServerCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ServerCore PUBLIC Project::Common ws2_32 mswsock)
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SERVER_CORE_SOURCES})
+set_target_properties(ServerCore PROPERTIES FOLDER "Server")
+
+add_executable(Server src/main.cpp)
+target_link_libraries(Server PRIVATE Project::ServerCore)
+set_target_properties(Server PROPERTIES FOLDER "Server")
+
+if(PROJECT_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()

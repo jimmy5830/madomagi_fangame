@@ -1,28 +1,19 @@
-// Minimal self-contained test runner (no third-party framework).
+#include "TestHarness.h"
 
-#include "Common/Packets.h"
-#include "Common/Protocol.h"
-#include "Common/SpscRingBuffer.h"
+#include "Common/Collision/Intersect.h"
+#include "Common/Core/SpscRingBuffer.h"
+#include "Common/Game/CombatClass.h"
+#include "Common/Net/Packets.h"
+#include "Common/Net/Protocol.h"
 
 #include <array>
-#include <cstdio>
 #include <cstring>
 #include <thread>
 
 namespace
 {
 
-int g_failures = 0;
-
-#define CHECK(expr)                                                                                                    \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (!(expr))                                                                                                   \
-        {                                                                                                              \
-            std::printf("  FAILED: %s (%s:%d)\n", #expr, __FILE__, __LINE__);                                          \
-            ++g_failures;                                                                                              \
-        }                                                                                                              \
-    } while (false)
+using math::Vec3;
 
 template <typename T>
 std::array<std::byte, sizeof(T)> ToBytes(const T& value)
@@ -32,12 +23,17 @@ std::array<std::byte, sizeof(T)> ToBytes(const T& value)
     return bytes;
 }
 
+// ----- Net -----------------------------------------------------------------
 void TestMakePacket()
 {
-    const auto p = net::MakePacket<net::C2S_MoveInput>();
-    CHECK(p.header.size == sizeof(net::C2S_MoveInput));
-    CHECK(p.header.id == static_cast<std::uint16_t>(net::PacketId::C2S_MoveInput));
+    const auto p = net::MakePacket<net::C2S_FireArrow>();
+    CHECK(p.header.size == sizeof(net::C2S_FireArrow));
+    CHECK(p.header.id == static_cast<std::uint16_t>(net::PacketId::C2S_FireArrow));
     CHECK(p.inputSeq == 0);
+
+    const auto chain = net::MakePacket<net::S2C_ChainLightning>();
+    CHECK(chain.count == 0);
+    CHECK(net::S2C_ChainLightning::kMaxTargets == 5);
 }
 
 void TestParseHeader()
@@ -48,25 +44,26 @@ void TestParseHeader()
     packet.playerId = 42;
     const auto bytes = ToBytes(packet);
 
-    // Full packet present.
     CHECK(net::TryParseHeader(bytes, out) == net::ParseResult::Ok);
     CHECK(out.size == sizeof(net::S2C_PlayerState));
 
-    // Partial header, partial body.
     CHECK(net::TryParseHeader(std::span(bytes).first(2), out) == net::ParseResult::NeedMoreData);
     CHECK(net::TryParseHeader(std::span(bytes).first(sizeof(bytes) - 1), out) == net::ParseResult::NeedMoreData);
 
-    // Malformed headers.
     net::PacketHeader bad{2, static_cast<std::uint16_t>(net::PacketId::C2S_Ping)};
     CHECK(net::TryParseHeader(ToBytes(bad), out) == net::ParseResult::InvalidSize);
 
     bad = {static_cast<std::uint16_t>(net::kMaxPacketSize + 1), static_cast<std::uint16_t>(net::PacketId::C2S_Ping)};
     CHECK(net::TryParseHeader(ToBytes(bad), out) == net::ParseResult::InvalidSize);
 
+    // Sentinels and gaps are not valid ids.
+    bad = {net::kHeaderSize, static_cast<std::uint16_t>(net::PacketId::C2S_End)};
+    CHECK(net::TryParseHeader(ToBytes(bad), out) == net::ParseResult::InvalidId);
     bad = {net::kHeaderSize, 1500};
     CHECK(net::TryParseHeader(ToBytes(bad), out) == net::ParseResult::InvalidId);
 }
 
+// ----- Core ----------------------------------------------------------------
 void TestSpscSingleThread()
 {
     core::SpscRingBuffer<int, 4> ring;
@@ -91,7 +88,7 @@ void TestSpscSingleThread()
 void TestSpscTwoThreads()
 {
     constexpr std::uint32_t kCount = 1'000'000;
-    static core::SpscRingBuffer<std::uint32_t, 1024> ring; // static: keep the 4 KB buffer off the stack
+    static core::SpscRingBuffer<std::uint32_t, 1024> ring;
 
     std::thread producer([] {
         for (std::uint32_t i = 0; i < kCount; ++i)
@@ -124,28 +121,61 @@ void TestSpscTwoThreads()
     CHECK(ring.SizeApprox() == 0);
 }
 
+// ----- Math / Collision ----------------------------------------------------
+void TestQuatRotate()
+{
+    const Vec3 forward = math::Rotate(math::Quat::FromYaw(math::kPi * 0.5f), {0.0f, 0.0f, 1.0f});
+    CHECK(test::Near(forward.x, 1.0f) && test::Near(forward.y, 0.0f) && test::Near(forward.z, 0.0f));
+}
+
+void TestSegmentSegment()
+{
+    // Perpendicular skew segments 2 units apart on Y.
+    const auto cp = collision::ClosestPointsSegmentSegment({{-1, 0, 0}, {1, 0, 0}}, {{0, 2, -1}, {0, 2, 1}});
+    CHECK(test::Near(cp.distanceSq, 4.0f));
+    CHECK(test::Near(cp.s, 0.5f) && test::Near(cp.t, 0.5f));
+}
+
+void TestSweptSphereVsCapsule()
+{
+    const collision::Capsule target = game::MakeCharacterCapsule({0.0f, 0.0f, 10.0f});
+    collision::SweepHit hit{};
+
+    // Straight shot at chest height: first contact at z = 10 - (0.4 + 0.1).
+    CHECK(collision::SweptSphereVsCapsule({{0, 1.3f, 0}, {0, 1.3f, 20}}, 0.1f, target, hit));
+    CHECK(test::Near(hit.position.z, 9.5f));
+    CHECK(test::Near(hit.t, 9.5f / 20.0f));
+
+    // Passes 1 m to the side: miss.
+    CHECK(!collision::SweptSphereVsCapsule({{1, 1.3f, 0}, {1, 1.3f, 20}}, 0.1f, target, hit));
+
+    // Path ends before the target: miss.
+    CHECK(!collision::SweptSphereVsCapsule({{0, 1.3f, 0}, {0, 1.3f, 9}}, 0.1f, target, hit));
+}
+
+void TestObbVsCapsule()
+{
+    const collision::Obb box =
+        collision::Obb::FromRotation({0, 1, 0}, {1.0f, 0.5f, 1.0f}, math::Quat::FromYaw(math::kPi * 0.25f));
+
+    CHECK(collision::ObbVsCapsule(box, game::MakeCharacterCapsule({0.0f, 0.0f, 0.0f})));  // inside
+    CHECK(collision::ObbVsCapsule(box, game::MakeCharacterCapsule({0.0f, 0.0f, 1.6f})));  // corner reach ~1.41 + 0.4
+    CHECK(!collision::ObbVsCapsule(box, game::MakeCharacterCapsule({0.0f, 0.0f, 2.0f}))); // just outside
+}
+
 } // namespace
 
 int main()
 {
-    struct
-    {
-        const char* name;
-        void (*fn)();
-    } const tests[] = {
+    const test::TestCase tests[] = {
         {"MakePacket", TestMakePacket},
         {"ParseHeader", TestParseHeader},
         {"SpscSingleThread", TestSpscSingleThread},
         {"SpscTwoThreads", TestSpscTwoThreads},
+        {"QuatRotate", TestQuatRotate},
+        {"SegmentSegment", TestSegmentSegment},
+        {"SweptSphereVsCapsule", TestSweptSphereVsCapsule},
+        {"ObbVsCapsule", TestObbVsCapsule},
     };
-
-    for (const auto& t : tests)
-    {
-        const int before = g_failures;
-        t.fn();
-        std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", t.name);
-    }
-
-    std::printf("%d failure(s)\n", g_failures);
-    return g_failures == 0 ? 0 : 1;
+    return test::RunAll(tests);
 }

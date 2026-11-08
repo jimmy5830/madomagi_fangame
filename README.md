@@ -2,10 +2,22 @@
 
 ## Layout
 ```
-Common/   protocol (PacketHeader, packets), lock-free SPSC ring buffer  -> static lib
-  tests/  CommonTests (no third-party framework, run via CTest)
-Server/   WinSock2 + IOCP dedicated server
-Client/   Win32 + DirectX 12 client
+Common/                         static lib shared by Client + Server
+  include/Common/
+    Core/SpscRingBuffer.h       lock-free SPSC queue (net thread -> game thread)
+    Net/Protocol.h, Packets.h   4B header framing, class-specific combat packets
+    Math/MathTypes.h            Vec3, Quat
+    Collision/Shapes.h          Segment, Sphere, Capsule, Obb
+    Collision/Intersect.h       swept sphere vs capsule (Archer), OBB vs capsule (Swordsman)
+    Game/CombatClass.h          ClassType + shared tuning (both sides read the same numbers)
+  tests/                        CommonTests + header-only TestHarness
+Server/
+  src/Game/Combat/HitValidator  authoritative arrow sweep / slash arc / chain lightning
+  src/main.cpp                  (IOCP engine, sessions, GameRoom: next)
+  tests/                        ServerTests
+Client/
+  src/Gameplay/                 PlayerClass, FrostArcher, LightningSwordsman (attack intent -> packet)
+  src/main.cpp                  (Win32 loop, DX12 renderer, net worker: next)
 ```
 
 ## Build (CMake is the source of truth)
