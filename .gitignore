@@ -1,0 +1,24 @@
+# Build output
+/build/
+/out/
+/bin/
+
+# IDE
+.idea/
+.vs/
+*.user
+*.suo
+*.DotSettings.user
+/cmake-build-*/
+
+# MSVC artifacts
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.ipch
+*.VC.db
+
+# Shader build output
+*.cso
