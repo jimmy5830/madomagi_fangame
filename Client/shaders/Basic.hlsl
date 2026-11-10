@@ -1,0 +1,60 @@
+// Basic lit shader for opaque primitives (player cube, world spheres).
+//
+// Root signature (built in C++, SceneRenderer.cpp):
+//   b0  root CBV        FrameConstants  - once per frame
+//   b1  root constants  ObjectConstants - per draw (world matrix + color, 20 DWORDs)
+//
+// Matrices are written by DirectXMath (row-vector convention), so they are declared row_major
+// and multiplied as mul(vector, matrix).
+
+cbuffer FrameConstants : register(b0)
+{
+    row_major float4x4 g_viewProj;
+    float3 g_lightDir;   // direction the light travels, normalized
+    float g_ambient;
+    float3 g_cameraPos;
+    float g_rimStrength;
+};
+
+cbuffer ObjectConstants : register(b1)
+{
+    row_major float4x4 g_world;
+    float4 g_color;
+};
+
+struct VSInput
+{
+    float3 position : POSITION;
+    float3 normal : NORMAL;
+};
+
+struct PSInput
+{
+    float4 position : SV_POSITION;
+    float3 worldPos : WORLDPOS;
+    float3 normal : NORMAL;
+};
+
+PSInput VSMain(VSInput input)
+{
+    PSInput output;
+    const float4 worldPos = mul(float4(input.position, 1.0f), g_world);
+    output.position = mul(worldPos, g_viewProj);
+    output.worldPos = worldPos.xyz;
+    // Uniform scale + rotation only, so the upper 3x3 is a valid normal matrix.
+    output.normal = mul(input.normal, (float3x3)g_world);
+    return output;
+}
+
+float4 PSMain(PSInput input) : SV_TARGET
+{
+    const float3 n = normalize(input.normal);
+    const float3 toCamera = normalize(g_cameraPos - input.worldPos);
+
+    const float diffuse = saturate(dot(n, -g_lightDir));
+    // Rim term keeps silhouettes readable against the pure black background.
+    const float rim = pow(1.0f - saturate(dot(n, toCamera)), 3.0f) * g_rimStrength;
+
+    const float3 lit = g_color.rgb * (g_ambient + (1.0f - g_ambient) * diffuse) + rim;
+    return float4(saturate(lit), g_color.a);
+}

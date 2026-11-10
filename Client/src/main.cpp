@@ -1,22 +1,27 @@
-// Client entry point: Win32 window + Raw Input + fixed-timestep frame loop.
+// Client entry point: Win32 window + Raw Input + fixed-timestep frame loop + DX12 scene.
 //
 //   ┌──────────── frame (variable rate) ────────────┐
 //   │ Input::BeginFrame                              │
 //   │ Window::PumpMessages  ── WM_INPUT ─▶ Input     │
-//   │ per-frame input: mouse look, capture toggle    │
+//   │ per-frame input: orbit camera, capture toggle  │
 //   │ while (accumulator >= dt) SimTick()  @60Hz     │  ← same dt as the server GameRoom
-//   │ Render(alpha)          (DX12: next step)       │
+//   │ Render(alpha): interpolate prev→current tick   │
+//   │ Present(vsync) paces the loop                  │
 //   └────────────────────────────────────────────────┘
 //
-// Controls: LMB = capture mouse / primary attack, Esc = release mouse, WASD = move,
-//           Space/Ctrl = up/down, Tab = switch class, Alt+F4 = quit.
+// Scene: black void, white player cube, white world spheres, third-person orbit camera.
+// Controls: LMB = capture mouse / primary attack, Esc = release mouse, WASD = move (camera-relative),
+//           mouse = orbit, wheel = zoom, Tab = switch class, Alt+F4 = quit.
 
 #include "Common/Game/SimConfig.h"
 #include "Gameplay/PlayerClass.h"
 #include "Platform/Clock.h"
 #include "Platform/Input.h"
 #include "Platform/Window.h"
+#include "Renderer/GpuDevice.h"
+#include "Renderer/SceneRenderer.h"
 
+#include <DirectXMath.h>
 #include <Windows.h>
 
 #include <algorithm>
@@ -24,7 +29,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <numbers>
+#include <vector>
 
 namespace
 {
@@ -33,23 +41,46 @@ using client::platform::Clock;
 using client::platform::Input;
 using client::platform::MouseButton;
 using client::platform::Window;
+using client::renderer::DrawItem;
+using client::renderer::MeshId;
+using namespace DirectX;
 
-constexpr double kMaxFrameSeconds = 0.25;   // clamp after breakpoints / window drags (spiral-of-death guard)
-constexpr int kMaxTicksPerFrame = 8;        // hard cap on catch-up work in one frame
+constexpr double kMaxFrameSeconds = 0.25;    // clamp after breakpoints / window drags (spiral-of-death guard)
+constexpr int kMaxTicksPerFrame = 8;         // hard cap on catch-up work in one frame
 constexpr double kTitleRefreshSeconds = 0.5;
 constexpr float kMouseSensitivity = 0.0025f; // radians per raw mouse count
 constexpr float kMoveSpeed = 6.0f;           // meters per second
-constexpr float kMaxPitch = 1.55f;           // just under 90 degrees
+constexpr float kTurnSpeed = 12.0f;          // cube facing slerp rate (1/s)
+constexpr float kPlayerSize = 1.0f;          // cube edge length (meters)
+constexpr float kMinPitch = -1.35f;          // looking down
+constexpr float kMaxPitch = 0.6f;            // looking up
+constexpr float kMinCameraDistance = 3.0f;
+constexpr float kMaxCameraDistance = 25.0f;
+constexpr float kClearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+constexpr XMFLOAT4 kWhite{1.0f, 1.0f, 1.0f, 1.0f};
 
-// Free-fly camera state until the DX12 renderer and real player entity exist.
 struct LocalPlayer
 {
-    math::Vec3 position{0.0f, 1.7f, -5.0f};
-    float yaw = 0.0f;   // radians, 0 = +Z
-    float pitch = 0.0f; // radians, + = look up
+    math::Vec3 position{0.0f, 0.0f, 0.0f}; // feet
+    math::Vec3 previousPosition{0.0f, 0.0f, 0.0f};
+    float facingYaw = 0.0f; // cube rotation, follows movement direction
+    float previousFacingYaw = 0.0f;
     std::unique_ptr<client::gameplay::PlayerClass> playerClass;
     game::ClassType classType = game::ClassType::FrostArcher;
     std::uint32_t attacksIssued = 0;
+};
+
+struct OrbitCamera
+{
+    float yaw = 0.0f;     // radians, 0 = looking toward +Z
+    float pitch = -0.35f; // radians, negative = looking down at the player
+    float distance = 8.0f;
+};
+
+struct WorldSphere
+{
+    math::Vec3 center;
+    float radius;
 };
 
 [[nodiscard]] math::Vec3 Forward(float yaw, float pitch) noexcept
@@ -58,13 +89,54 @@ struct LocalPlayer
     return {std::sin(yaw) * cp, std::sin(pitch), std::cos(yaw) * cp};
 }
 
+[[nodiscard]] float WrapAngle(float radians) noexcept
+{
+    constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+    radians = std::fmod(radians + std::numbers::pi_v<float>, kTwoPi);
+    return (radians < 0.0f ? radians + kTwoPi : radians) - std::numbers::pi_v<float>;
+}
+
+[[nodiscard]] float LerpAngle(float from, float to, float t) noexcept
+{
+    return from + WrapAngle(to - from) * t;
+}
+
+[[nodiscard]] math::Vec3 Lerp(const math::Vec3& a, const math::Vec3& b, float t) noexcept
+{
+    return a + (b - a) * t;
+}
+
 [[nodiscard]] const wchar_t* ClassName(game::ClassType type) noexcept
 {
     return type == game::ClassType::FrostArcher ? L"Frost Archer" : L"Lightning Swordsman";
 }
 
+// Static props: an inner ring, an outer ring and a few large landmarks so motion is readable in the void.
+[[nodiscard]] std::vector<WorldSphere> BuildWorldSpheres()
+{
+    std::vector<WorldSphere> spheres;
+    constexpr int kInnerCount = 8;
+    for (int i = 0; i < kInnerCount; ++i)
+    {
+        const float angle = 2.0f * std::numbers::pi_v<float> * static_cast<float>(i) / kInnerCount;
+        const float radius = 0.6f + 0.15f * static_cast<float>(i % 3);
+        spheres.push_back({{8.0f * std::sin(angle), radius, 8.0f * std::cos(angle)}, radius});
+    }
+    constexpr int kOuterCount = 12;
+    for (int i = 0; i < kOuterCount; ++i)
+    {
+        const float angle = 2.0f * std::numbers::pi_v<float> * (static_cast<float>(i) + 0.5f) / kOuterCount;
+        const float radius = 1.0f + 0.4f * static_cast<float>(i % 2);
+        spheres.push_back({{18.0f * std::sin(angle), radius, 18.0f * std::cos(angle)}, radius});
+    }
+    spheres.push_back({{30.0f, 4.0f, 25.0f}, 4.0f});
+    spheres.push_back({{-35.0f, 6.0f, -10.0f}, 6.0f});
+    spheres.push_back({{5.0f, 3.0f, -40.0f}, 3.0f});
+    return spheres;
+}
+
 // Per-frame (render-rate) input: look and mode toggles should not wait for the next 60Hz tick.
-void UpdateFrameInput(Input& input, LocalPlayer& player)
+void UpdateFrameInput(Input& input, OrbitCamera& camera, LocalPlayer& player)
 {
     if (!input.IsMouseCaptured() && input.WasPressed(MouseButton::Left))
     {
@@ -79,10 +151,11 @@ void UpdateFrameInput(Input& input, LocalPlayer& player)
 
     if (input.IsMouseCaptured())
     {
-        player.yaw += static_cast<float>(input.MouseDeltaX()) * kMouseSensitivity;
-        player.pitch -= static_cast<float>(input.MouseDeltaY()) * kMouseSensitivity;
-        player.pitch = std::clamp(player.pitch, -kMaxPitch, kMaxPitch);
+        camera.yaw = WrapAngle(camera.yaw + static_cast<float>(input.MouseDeltaX()) * kMouseSensitivity);
+        camera.pitch -= static_cast<float>(input.MouseDeltaY()) * kMouseSensitivity;
+        camera.pitch = std::clamp(camera.pitch, kMinPitch, kMaxPitch);
     }
+    camera.distance = std::clamp(camera.distance - input.WheelDelta(), kMinCameraDistance, kMaxCameraDistance);
 
     if (input.WasPressed(VK_TAB))
     {
@@ -93,11 +166,15 @@ void UpdateFrameInput(Input& input, LocalPlayer& player)
 }
 
 // Fixed-rate simulation: everything the server will later re-simulate for reconciliation lives here.
-void SimTick(const Input& input, LocalPlayer& player, std::uint32_t tick, std::uint64_t nowMs)
+void SimTick(const Input& input, const OrbitCamera& camera, LocalPlayer& player, std::uint32_t tick,
+             std::uint64_t nowMs)
 {
     const auto dt = static_cast<float>(game::kTickSeconds);
+    player.previousPosition = player.position;
+    player.previousFacingYaw = player.facingYaw;
 
-    const math::Vec3 forward{std::sin(player.yaw), 0.0f, std::cos(player.yaw)};
+    // Camera-relative movement on the XZ plane.
+    const math::Vec3 forward{std::sin(camera.yaw), 0.0f, std::cos(camera.yaw)};
     const math::Vec3 right{forward.z, 0.0f, -forward.x};
     math::Vec3 move{0.0f, 0.0f, 0.0f};
     if (input.IsDown('W'))
@@ -108,13 +185,12 @@ void SimTick(const Input& input, LocalPlayer& player, std::uint32_t tick, std::u
         move += right;
     if (input.IsDown('A'))
         move += -right;
-    if (input.IsDown(VK_SPACE))
-        move += math::Vec3{0.0f, 1.0f, 0.0f};
-    if (input.IsDown(VK_LCONTROL))
-        move += math::Vec3{0.0f, -1.0f, 0.0f};
     if (math::LengthSq(move) > 0.0f)
     {
-        player.position += math::Normalize(move) * (kMoveSpeed * dt);
+        move = math::Normalize(move);
+        player.position += move * (kMoveSpeed * dt);
+        const float targetYaw = std::atan2(move.x, move.z);
+        player.facingYaw = WrapAngle(LerpAngle(player.facingYaw, targetYaw, std::min(1.0f, kTurnSpeed * dt)));
     }
 
     if (input.IsMouseCaptured() && input.IsDown(MouseButton::Left) && player.playerClass)
@@ -124,8 +200,8 @@ void SimTick(const Input& input, LocalPlayer& player, std::uint32_t tick, std::u
             .clientTick = tick,
             .nowMs = nowMs,
             .feetPosition = player.position,
-            .aimDirection = Forward(player.yaw, player.pitch),
-            .yaw = player.yaw,
+            .aimDirection = Forward(camera.yaw, camera.pitch),
+            .yaw = camera.yaw,
         };
         std::array<std::byte, 64> packet{}; // replaced by a send-ring slot once the net worker exists
         if (player.playerClass->TryPrimaryAttack(ctx, packet) > 0)
@@ -135,14 +211,53 @@ void SimTick(const Input& input, LocalPlayer& player, std::uint32_t tick, std::u
     }
 }
 
+void BuildDrawList(const LocalPlayer& player, const std::vector<WorldSphere>& spheres, float alpha,
+                   std::vector<DrawItem>& out)
+{
+    out.clear();
+
+    // Player: interpolated between the last two sim ticks so motion is smooth at any refresh rate.
+    const math::Vec3 pos = Lerp(player.previousPosition, player.position, alpha);
+    const float yaw = LerpAngle(player.previousFacingYaw, player.facingYaw, alpha);
+    DrawItem cube{MeshId::Cube, {}, kWhite};
+    XMStoreFloat4x4(&cube.world, XMMatrixScaling(kPlayerSize, kPlayerSize, kPlayerSize) * XMMatrixRotationY(yaw) *
+                                     XMMatrixTranslation(pos.x, pos.y + kPlayerSize * 0.5f, pos.z));
+    out.push_back(cube);
+
+    for (const WorldSphere& sphere : spheres)
+    {
+        DrawItem item{MeshId::Sphere, {}, kWhite};
+        XMStoreFloat4x4(&item.world, XMMatrixScaling(sphere.radius, sphere.radius, sphere.radius) *
+                                         XMMatrixTranslation(sphere.center.x, sphere.center.y, sphere.center.z));
+        out.push_back(item);
+    }
+}
+
+[[nodiscard]] client::renderer::Camera MakeCamera(const OrbitCamera& orbit, const LocalPlayer& player, float alpha)
+{
+    const math::Vec3 pos = Lerp(player.previousPosition, player.position, alpha);
+    const math::Vec3 target = pos + math::Vec3{0.0f, kPlayerSize, 0.0f};
+    const math::Vec3 eye = target - Forward(orbit.yaw, orbit.pitch) * orbit.distance;
+
+    client::renderer::Camera camera{};
+    camera.position = {eye.x, eye.y, eye.z};
+    camera.target = {target.x, target.y, target.z};
+    return camera;
+}
+
+[[nodiscard]] std::filesystem::path ExecutableDirectory()
+{
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return std::filesystem::path(std::wstring_view(path, length)).parent_path();
+}
+
 void UpdateTitle(Window& window, const LocalPlayer& player, double fps, std::uint32_t tick, bool captured)
 {
     wchar_t title[256];
-    std::swprintf(title, std::size(title),
-                  L"3dProject | %.0f FPS | tick %u | %ls | attacks %u | pos (%.1f, %.1f, %.1f) yaw %.0f° | %ls",
+    std::swprintf(title, std::size(title), L"3dProject | %.0f FPS | tick %u | %ls | attacks %u | pos (%.1f, %.1f) | %ls",
                   fps, tick, ClassName(player.classType), player.attacksIssued, player.position.x,
-                  player.position.y, player.position.z, player.yaw * 57.2957795f,
-                  captured ? L"Esc: release mouse" : L"Click: capture mouse");
+                  player.position.z, captured ? L"Esc: release mouse" : L"Click: capture mouse");
     window.SetTitle(title);
 }
 
@@ -159,8 +274,23 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
         return 1;
     }
 
+    // Declared after Window so it is destroyed first (it waits for the GPU before releasing resources).
+    client::renderer::GpuDevice gpu;
+    client::renderer::SceneRenderer scene;
+    if (!gpu.Initialize(window.Handle(), window.ClientWidth(), window.ClientHeight()) ||
+        !scene.Initialize(gpu, ExecutableDirectory() / L"shaders"))
+    {
+        MessageBoxW(window.Handle(), L"Failed to initialize DirectX 12. See the debugger output for details.",
+                    L"3dProject", MB_ICONERROR);
+        return 1;
+    }
+
     LocalPlayer player;
     player.playerClass = client::gameplay::CreatePlayerClass(player.classType);
+    OrbitCamera orbit;
+    const std::vector<WorldSphere> worldSpheres = BuildWorldSpheres();
+    std::vector<DrawItem> drawList;
+    drawList.reserve(worldSpheres.size() + 1);
 
     Clock clock;
     double previous = clock.Seconds();
@@ -182,19 +312,13 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
         const double frameSeconds = std::min(now - previous, kMaxFrameSeconds);
         previous = now;
 
-        if (window.IsMinimized())
-        {
-            // Nothing to present; keep the process cheap. The sim (and later the net worker) still advances.
-            Sleep(10);
-        }
-
-        UpdateFrameInput(input, player);
+        UpdateFrameInput(input, orbit, player);
 
         accumulator += frameSeconds;
         int ticksThisFrame = 0;
         while (accumulator >= game::kTickSeconds && ticksThisFrame < kMaxTicksPerFrame)
         {
-            SimTick(input, player, tick, clock.Milliseconds());
+            SimTick(input, orbit, player, tick, clock.Milliseconds());
             ++tick;
             ++ticksThisFrame;
             accumulator -= game::kTickSeconds;
@@ -205,14 +329,25 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
             accumulator = 0.0; // dropped time: better to slow down than to never catch up
         }
 
-        if (window.ConsumeResize())
+        if (window.ConsumeResize() && !gpu.Resize(window.ClientWidth(), window.ClientHeight()))
         {
-            // Swap chain ResizeBuffers goes here (DX12 step).
+            MessageBoxW(window.Handle(), L"Swap chain resize failed.", L"3dProject", MB_ICONERROR);
+            break;
         }
 
-        // const double alpha = accumulator / game::kTickSeconds;  // render interpolation factor
-        // Renderer::Frame(alpha) goes here; Present(vsync) will pace the loop.
-        Sleep(1); // placeholder pacing until Present exists, so the empty loop does not peg a core
+        if (window.IsMinimized())
+        {
+            Sleep(10); // nothing to present; the sim (and later the net worker) still advances
+        }
+        else
+        {
+            const auto alpha = static_cast<float>(accumulator / game::kTickSeconds);
+            BuildDrawList(player, worldSpheres, alpha, drawList);
+
+            ID3D12GraphicsCommandList* list = gpu.BeginFrame(kClearColor);
+            scene.Render(list, gpu.FrameIndex(), gpu.AspectRatio(), MakeCamera(orbit, player, alpha), drawList);
+            gpu.EndFrame(/*vsync=*/true);
+        }
 
         ++framesSinceTitle;
         titleTimer += frameSeconds;
@@ -223,5 +358,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
             framesSinceTitle = 0;
         }
     }
+
+    gpu.WaitIdle();
     return 0;
 }

@@ -19,7 +19,10 @@ Server/
 Client/
   src/Gameplay/                 PlayerClass, FrostArcher, LightningSwordsman (attack intent -> packet)
   src/Platform/                 Window (Win32 WndProc, DPI, resize), Input (Raw Input), Clock (QPC)
-  src/main.cpp                  fixed-timestep loop @60Hz (DX12 renderer, net worker: next)
+  src/Renderer/                 GpuDevice (device, triple-buffered swap chain, reverse-Z depth, fences),
+                                Mesh (cube/sphere -> DEFAULT heap), SceneRenderer (root sig, PSO, draw list)
+  shaders/                      HLSL, copied next to the exe and compiled at runtime
+  src/main.cpp                  fixed-timestep loop @60Hz, player cube + orbit camera (net worker: next)
 ```
 
 ## Build (CMake is the source of truth)
