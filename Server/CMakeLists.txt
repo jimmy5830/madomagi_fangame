@@ -2,6 +2,15 @@
 
 # Server logic lives in a library so tests can link it without the executable entry point.
 set(SERVER_CORE_SOURCES
+    # Net (IOCP engine)
+    src/Net/IocpCore.h
+    src/Net/IocpCore.cpp
+    src/Net/PacketHandler.h
+    src/Net/SendBufferPool.h
+    src/Net/Session.h
+    src/Net/Session.cpp
+    src/Net/NetworkServer.h
+    src/Net/NetworkServer.cpp
     # Game / Combat
     src/Game/Combat/HitValidator.h
     src/Game/Combat/HitValidator.cpp)

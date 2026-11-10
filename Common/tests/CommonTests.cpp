@@ -1,14 +1,18 @@
 #include "TestHarness.h"
 
 #include "Common/Collision/Intersect.h"
+#include "Common/Core/LockFreeIndexStack.h"
 #include "Common/Core/SpscRingBuffer.h"
 #include "Common/Game/CombatClass.h"
 #include "Common/Net/Packets.h"
 #include "Common/Net/Protocol.h"
 
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <memory>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -121,6 +125,79 @@ void TestSpscTwoThreads()
     CHECK(ring.SizeApprox() == 0);
 }
 
+void TestIndexStackSingleThread()
+{
+    core::LockFreeIndexStack stack;
+    stack.Init(3);
+    std::uint32_t a = 99, b = 99, c = 99, d = 99;
+
+    CHECK(stack.Pop(a) && a == 0);
+    CHECK(stack.Pop(b) && b == 1);
+    CHECK(stack.Pop(c) && c == 2);
+    CHECK(!stack.Pop(d));
+    CHECK(stack.SizeApprox() == 0);
+
+    stack.Push(b);
+    CHECK(stack.Pop(d) && d == 1); // LIFO
+    stack.Push(a);
+    stack.Push(c);
+    stack.Push(d);
+    CHECK(stack.SizeApprox() == 3);
+}
+
+void TestIndexStackConcurrentOwnership()
+{
+    // Every index must be owned by at most one thread at any time (ABA would break this).
+    constexpr std::uint32_t kCapacity = 64;
+    constexpr int kThreads = 8;
+    constexpr int kIterations = 200'000;
+
+    core::LockFreeIndexStack stack;
+    stack.Init(kCapacity);
+    auto owned = std::make_unique<std::atomic<bool>[]>(kCapacity);
+    std::atomic<bool> violation{false};
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&] {
+            for (int i = 0; i < kIterations; ++i)
+            {
+                std::uint32_t index = 0;
+                if (!stack.Pop(index))
+                {
+                    continue;
+                }
+                if (owned[index].exchange(true))
+                {
+                    violation.store(true);
+                }
+                owned[index].store(false);
+                stack.Push(index);
+            }
+        });
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+
+    CHECK(!violation.load());
+    CHECK(stack.SizeApprox() == kCapacity);
+
+    // Drain: each index exactly once.
+    std::array<bool, kCapacity> seen{};
+    std::uint32_t index = 0;
+    std::uint32_t count = 0;
+    while (stack.Pop(index))
+    {
+        CHECK(index < kCapacity && !seen[index]);
+        seen[index] = true;
+        ++count;
+    }
+    CHECK(count == kCapacity);
+}
+
 // ----- Math / Collision ----------------------------------------------------
 void TestQuatRotate()
 {
@@ -172,6 +249,8 @@ int main()
         {"ParseHeader", TestParseHeader},
         {"SpscSingleThread", TestSpscSingleThread},
         {"SpscTwoThreads", TestSpscTwoThreads},
+        {"IndexStackSingleThread", TestIndexStackSingleThread},
+        {"IndexStackConcurrentOwnership", TestIndexStackConcurrentOwnership},
         {"QuatRotate", TestQuatRotate},
         {"SegmentSegment", TestSegmentSegment},
         {"SweptSphereVsCapsule", TestSweptSphereVsCapsule},
