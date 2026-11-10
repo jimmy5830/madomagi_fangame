@@ -1,8 +1,13 @@
 #include "Renderer/SceneRenderer.h"
 
+#include "Soulgem/SgmReader.h"
+
 #include <d3dcompiler.h>
 
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace client::renderer
 {
@@ -34,7 +39,13 @@ namespace
 
 } // namespace
 
-bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& shaderDirectory)
+// The cooked vertex layout is uploaded as-is, so it must be byte-identical to the renderer's.
+static_assert(sizeof(Vertex) == sizeof(soulgem::SgmVertex));
+static_assert(offsetof(Vertex, position) == offsetof(soulgem::SgmVertex, position));
+static_assert(offsetof(Vertex, normal) == offsetof(soulgem::SgmVertex, normal));
+
+bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& shaderDirectory,
+                               const std::filesystem::path& assetDirectory)
 {
     ID3D12Device* d3d = device.Device();
     if (!CreateRootSignature(d3d) || !CreatePipeline(d3d, shaderDirectory / L"Basic.hlsl") ||
@@ -43,8 +54,52 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
         return false;
     }
 
-    return UploadMesh(device, GenerateCube(), m_meshes[static_cast<std::size_t>(MeshId::Cube)]) &&
-           UploadMesh(device, GenerateSphere(48, 24), m_meshes[static_cast<std::size_t>(MeshId::Sphere)]);
+    if (!UploadMesh(device, GenerateCube(), m_meshes[static_cast<std::size_t>(MeshId::Cube)]) ||
+        !UploadMesh(device, GenerateSphere(48, 24), m_meshes[static_cast<std::size_t>(MeshId::Sphere)]))
+    {
+        return false;
+    }
+
+    // A missing or invalid cooked asset is not fatal: the scene still runs with the primitive stand-in.
+    if (!LoadCookedMesh(device, assetDirectory / L"Player.sgm", MeshId::Player))
+    {
+        OutputDebugStringW(L"[Assets] Player.sgm unavailable, using the cube\n");
+        m_meshes[static_cast<std::size_t>(MeshId::Player)] = m_meshes[static_cast<std::size_t>(MeshId::Cube)];
+    }
+    return true;
+}
+
+bool SceneRenderer::LoadCookedMesh(GpuDevice& device, const std::filesystem::path& path, MeshId id)
+{
+    soulgem::SgmFile file;
+    const soulgem::SgmError error = soulgem::LoadSgmFile(path, file);
+    if (error != soulgem::SgmError::None)
+    {
+        char message[512];
+        const std::string_view reason = soulgem::ToString(error);
+        std::snprintf(message, sizeof(message), "[Assets] %s: %.*s\n", path.string().c_str(),
+                      static_cast<int>(reason.size()), reason.data());
+        OutputDebugStringA(message);
+        return false;
+    }
+
+    const soulgem::SgmView& view = file.view;
+    std::vector<Submesh> submeshes;
+    submeshes.reserve(view.submeshes.size());
+    for (const soulgem::SgmSubmesh& s : view.submeshes)
+    {
+        Submesh submesh{s.indexStart, s.indexCount};
+        std::memcpy(submesh.color, s.baseColor, sizeof(submesh.color));
+        submeshes.push_back(submesh);
+    }
+
+    const MeshSource source{
+        .vertices = {reinterpret_cast<const Vertex*>(view.vertices.data()), view.vertices.size()},
+        .indexBytes = view.indexBytes,
+        .indexFormat = view.Index32() ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+        .submeshes = submeshes,
+    };
+    return UploadMesh(device, source, m_meshes[static_cast<std::size_t>(id)]);
 }
 
 bool SceneRenderer::CreateRootSignature(ID3D12Device* device)
@@ -173,9 +228,17 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
             list->IASetIndexBuffer(&mesh.ibv);
             bound = item.mesh;
         }
-        const ObjectConstants constants{item.world, item.color};
-        list->SetGraphicsRoot32BitConstants(1, kObjectConstantDwords, &constants, 0);
-        list->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+        for (const Submesh& submesh : mesh.submeshes)
+        {
+            // Material color tinted by the per-item color (white = authored color unchanged).
+            const ObjectConstants constants{
+                item.world,
+                {item.color.x * submesh.color[0], item.color.y * submesh.color[1], item.color.z * submesh.color[2],
+                 item.color.w * submesh.color[3]},
+            };
+            list->SetGraphicsRoot32BitConstants(1, kObjectConstantDwords, &constants, 0);
+            list->DrawIndexedInstanced(submesh.indexCount, 1, submesh.indexStart, 0, 0);
+        }
     }
 }
 

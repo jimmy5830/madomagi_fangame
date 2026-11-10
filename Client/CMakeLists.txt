@@ -32,6 +32,7 @@ target_include_directories(Client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_link_libraries(Client PRIVATE
     Project::Common
+    Project::Soulgem
     ws2_32
     d3d12
     dxgi
@@ -42,6 +43,24 @@ add_custom_command(TARGET Client POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:Client>/shaders
     COMMENT "Copying client shaders")
+
+# Cooked assets: .blend -> .sgm via Soulgem, then copied to <exe dir>/assets.
+soulgem_cook(CLIENT_COOKED_ASSETS
+    SOURCE ${PROJECT_SOURCE_DIR}/Assets/Models/Player.blend
+    NAME Player
+    OPTIONS --pivot feet --forward=-Y)
+add_custom_target(ClientAssets DEPENDS ${CLIENT_COOKED_ASSETS})
+set_target_properties(ClientAssets PROPERTIES FOLDER "Client")
+add_dependencies(Client ClientAssets)
+
+add_custom_command(TARGET Client POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${SOULGEM_ASSET_DIR} $<TARGET_FILE_DIR:Client>/assets
+    COMMENT "Copying cooked assets")
+
+if(PROJECT_BUILD_TESTS AND SOULGEM_BLENDER)
+    # End-to-end: the real cooked player must pass structural validation and the winding check.
+    add_test(NAME SoulgemCookedPlayer COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/Player.sgm --strict)
+endif()
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${CLIENT_SOURCES} ${CLIENT_SHADERS})
 set_target_properties(Client PROPERTIES FOLDER "Client")

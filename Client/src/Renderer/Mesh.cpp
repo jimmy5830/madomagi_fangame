@@ -84,11 +84,17 @@ MeshData GenerateSphere(std::uint32_t slices, std::uint32_t stacks)
     return mesh;
 }
 
-bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
+bool UploadMesh(GpuDevice& device, const MeshSource& source, GpuMesh& out)
 {
+    out = {};
+    if (source.vertices.empty() || source.indexBytes.empty())
+    {
+        return false;
+    }
+
     ID3D12Device* d3d = device.Device();
-    const UINT64 vbSize = data.vertices.size() * sizeof(Vertex);
-    const UINT64 ibSize = data.indices.size() * sizeof(std::uint16_t);
+    const UINT64 vbSize = source.vertices.size_bytes();
+    const UINT64 ibSize = source.indexBytes.size_bytes();
     const UINT64 ibOffset = AlignUp(vbSize, 256);
 
     const D3D12_HEAP_PROPERTIES defaultHeap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
@@ -97,7 +103,7 @@ bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
     const D3D12_RESOURCE_DESC ibDesc = BufferDesc(ibSize);
     const D3D12_RESOURCE_DESC stagingDesc = BufferDesc(ibOffset + ibSize);
 
-    // Buffers may be created in COMMON and promoted implicitly by the copy; then transitioned for drawing.
+    // Buffers are created in COMMON and promoted implicitly to COPY_DEST by the copy, then transitioned for drawing.
     ComPtr<ID3D12Resource> staging;
     if (!RENDERER_CHECK(d3d->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vbDesc,
                                                      D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -118,8 +124,8 @@ bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
     {
         return false;
     }
-    std::memcpy(mapped, data.vertices.data(), vbSize);
-    std::memcpy(mapped + ibOffset, data.indices.data(), ibSize);
+    std::memcpy(mapped, source.vertices.data(), vbSize);
+    std::memcpy(mapped + ibOffset, source.indexBytes.data(), ibSize);
     staging->Unmap(0, nullptr);
 
     ID3D12GraphicsCommandList* list = device.BeginUpload();
@@ -141,9 +147,35 @@ bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
     out.vbv.StrideInBytes = sizeof(Vertex);
     out.ibv.BufferLocation = out.indexBuffer->GetGPUVirtualAddress();
     out.ibv.SizeInBytes = static_cast<UINT>(ibSize);
-    out.ibv.Format = DXGI_FORMAT_R16_UINT;
-    out.indexCount = static_cast<UINT>(data.indices.size());
+    out.ibv.Format = source.indexFormat;
+    out.submeshes.assign(source.submeshes.begin(), source.submeshes.end());
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        out.boundsMin[axis] = source.vertices[0].position[axis];
+        out.boundsMax[axis] = source.vertices[0].position[axis];
+    }
+    for (const Vertex& v : source.vertices)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            out.boundsMin[axis] = v.position[axis] < out.boundsMin[axis] ? v.position[axis] : out.boundsMin[axis];
+            out.boundsMax[axis] = v.position[axis] > out.boundsMax[axis] ? v.position[axis] : out.boundsMax[axis];
+        }
+    }
     return true;
+}
+
+bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
+{
+    const Submesh whole{0, static_cast<UINT>(data.indices.size())};
+    const MeshSource source{
+        .vertices = data.vertices,
+        .indexBytes = std::as_bytes(std::span(data.indices)),
+        .indexFormat = DXGI_FORMAT_R16_UINT,
+        .submeshes = std::span(&whole, 1),
+    };
+    return UploadMesh(device, source, out);
 }
 
 } // namespace client::renderer

@@ -19,6 +19,7 @@ enum class MeshId : std::uint8_t
 {
     Cube,
     Sphere,
+    Player, // cooked by Soulgem from Assets/Models/Player.blend; falls back to Cube if missing
     Count
 };
 
@@ -41,7 +42,10 @@ struct Camera
 class SceneRenderer
 {
 public:
-    [[nodiscard]] bool Initialize(GpuDevice& device, const std::filesystem::path& shaderDirectory);
+    [[nodiscard]] bool Initialize(GpuDevice& device, const std::filesystem::path& shaderDirectory,
+                                  const std::filesystem::path& assetDirectory);
+
+    [[nodiscard]] const GpuMesh& Mesh(MeshId id) const noexcept { return m_meshes[static_cast<std::size_t>(id)]; }
 
     void Render(ID3D12GraphicsCommandList* list, UINT frameIndex, float aspectRatio, const Camera& camera,
                 std::span<const DrawItem> items);
@@ -69,6 +73,7 @@ private:
     [[nodiscard]] bool CreateRootSignature(ID3D12Device* device);
     [[nodiscard]] bool CreatePipeline(ID3D12Device* device, const std::filesystem::path& shaderPath);
     [[nodiscard]] bool CreateFrameConstants(ID3D12Device* device);
+    [[nodiscard]] bool LoadCookedMesh(GpuDevice& device, const std::filesystem::path& path, MeshId id);
 
     ComPtr<ID3D12RootSignature> m_rootSignature;
     ComPtr<ID3D12PipelineState> m_pipeline;

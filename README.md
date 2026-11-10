@@ -16,6 +16,11 @@ Server/
   src/Game/Combat/HitValidator  authoritative arrow sweep / slash arc / chain lightning
   src/main.cpp                  (IOCP engine, sessions, GameRoom: next)
   tests/                        ServerTests
+Tools/Soulgem/                  offline asset cooker: .blend -> .sgm (see Tools/Soulgem/README.md)
+  cook/soulgem_cook.py          runs inside headless Blender at build time
+  include/Soulgem/              .sgm format + validating zero-copy reader (linked by Client)
+  inspect/                      soulgem-inspect CLI (dump + winding check)
+Assets/Models/                  source .blend files (cooked into build/<preset>/assets)
 Client/
   src/Gameplay/                 PlayerClass, FrostArcher, LightningSwordsman (attack intent -> packet)
   src/Platform/                 Window (Win32 WndProc, DPI, resize), Input (Raw Input), Clock (QPC)
@@ -38,3 +43,4 @@ ctest --preset debug
 3. Edit `CMakeLists.txt` to add files; the `ZERO_CHECK` project regenerates the solution on build.
 
 Requirements: Visual Studio 2026 Build Tools (MSVC, Windows SDK), CMake 3.28+.
+Optional: Blender (any recent version, auto-detected) to cook `.blend` assets; without it the client uses primitives.

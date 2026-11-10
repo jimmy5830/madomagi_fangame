@@ -60,6 +60,7 @@ add_subdirectory(Common)
 if(PROJECT_BUILD_TESTS)
     add_subdirectory(Common/tests) # defines TestHarness used by Server/tests
 endif()
+add_subdirectory(Tools/Soulgem)   # asset cooker + reader (Client depends on it)
 add_subdirectory(Server)
 add_subdirectory(Client)
 

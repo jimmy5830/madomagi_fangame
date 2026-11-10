@@ -9,7 +9,8 @@
 //   │ Present(vsync) paces the loop                  │
 //   └────────────────────────────────────────────────┘
 //
-// Scene: black void, white player cube, white world spheres, third-person orbit camera.
+// Scene: black void, Soulgem-cooked player model (cube if the asset is missing), white world spheres,
+// third-person orbit camera.
 // Controls: LMB = capture mouse / primary attack, Esc = release mouse, WASD = move (camera-relative),
 //           mouse = orbit, wheel = zoom, Tab = switch class, Alt+F4 = quit.
 
@@ -51,7 +52,6 @@ constexpr double kTitleRefreshSeconds = 0.5;
 constexpr float kMouseSensitivity = 0.0025f; // radians per raw mouse count
 constexpr float kMoveSpeed = 6.0f;           // meters per second
 constexpr float kTurnSpeed = 12.0f;          // cube facing slerp rate (1/s)
-constexpr float kPlayerSize = 1.0f;          // cube edge length (meters)
 constexpr float kMinPitch = -1.35f;          // looking down
 constexpr float kMaxPitch = 0.6f;            // looking up
 constexpr float kMinCameraDistance = 3.0f;
@@ -211,18 +211,19 @@ void SimTick(const Input& input, const OrbitCamera& camera, LocalPlayer& player,
     }
 }
 
-void BuildDrawList(const LocalPlayer& player, const std::vector<WorldSphere>& spheres, float alpha,
-                   std::vector<DrawItem>& out)
+void BuildDrawList(const LocalPlayer& player, const client::renderer::GpuMesh& playerMesh,
+                   const std::vector<WorldSphere>& spheres, float alpha, std::vector<DrawItem>& out)
 {
     out.clear();
 
     // Player: interpolated between the last two sim ticks so motion is smooth at any refresh rate.
+    // The mesh's lowest point is lifted onto the feet position (cooked "feet" pivot -> 0, cube fallback -> 0.5).
     const math::Vec3 pos = Lerp(player.previousPosition, player.position, alpha);
     const float yaw = LerpAngle(player.previousFacingYaw, player.facingYaw, alpha);
-    DrawItem cube{MeshId::Cube, {}, kWhite};
-    XMStoreFloat4x4(&cube.world, XMMatrixScaling(kPlayerSize, kPlayerSize, kPlayerSize) * XMMatrixRotationY(yaw) *
-                                     XMMatrixTranslation(pos.x, pos.y + kPlayerSize * 0.5f, pos.z));
-    out.push_back(cube);
+    DrawItem model{MeshId::Player, {}, kWhite};
+    XMStoreFloat4x4(&model.world,
+                    XMMatrixRotationY(yaw) * XMMatrixTranslation(pos.x, pos.y - playerMesh.boundsMin[1], pos.z));
+    out.push_back(model);
 
     for (const WorldSphere& sphere : spheres)
     {
@@ -233,10 +234,13 @@ void BuildDrawList(const LocalPlayer& player, const std::vector<WorldSphere>& sp
     }
 }
 
-[[nodiscard]] client::renderer::Camera MakeCamera(const OrbitCamera& orbit, const LocalPlayer& player, float alpha)
+[[nodiscard]] client::renderer::Camera MakeCamera(const OrbitCamera& orbit, const LocalPlayer& player,
+                                                 const client::renderer::GpuMesh& playerMesh, float alpha)
 {
+    // Look at roughly shoulder height of whatever mesh represents the player.
+    const float height = playerMesh.boundsMax[1] - playerMesh.boundsMin[1];
     const math::Vec3 pos = Lerp(player.previousPosition, player.position, alpha);
-    const math::Vec3 target = pos + math::Vec3{0.0f, kPlayerSize, 0.0f};
+    const math::Vec3 target = pos + math::Vec3{0.0f, height * 0.8f, 0.0f};
     const math::Vec3 eye = target - Forward(orbit.yaw, orbit.pitch) * orbit.distance;
 
     client::renderer::Camera camera{};
@@ -278,7 +282,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
     client::renderer::GpuDevice gpu;
     client::renderer::SceneRenderer scene;
     if (!gpu.Initialize(window.Handle(), window.ClientWidth(), window.ClientHeight()) ||
-        !scene.Initialize(gpu, ExecutableDirectory() / L"shaders"))
+        !scene.Initialize(gpu, ExecutableDirectory() / L"shaders", ExecutableDirectory() / L"assets"))
     {
         MessageBoxW(window.Handle(), L"Failed to initialize DirectX 12. See the debugger output for details.",
                     L"3dProject", MB_ICONERROR);
@@ -288,6 +292,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
     LocalPlayer player;
     player.playerClass = client::gameplay::CreatePlayerClass(player.classType);
     OrbitCamera orbit;
+    const client::renderer::GpuMesh& playerMesh = scene.Mesh(MeshId::Player);
     const std::vector<WorldSphere> worldSpheres = BuildWorldSpheres();
     std::vector<DrawItem> drawList;
     drawList.reserve(worldSpheres.size() + 1);
@@ -342,10 +347,10 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _I
         else
         {
             const auto alpha = static_cast<float>(accumulator / game::kTickSeconds);
-            BuildDrawList(player, worldSpheres, alpha, drawList);
+            BuildDrawList(player, playerMesh, worldSpheres, alpha, drawList);
 
             ID3D12GraphicsCommandList* list = gpu.BeginFrame(kClearColor);
-            scene.Render(list, gpu.FrameIndex(), gpu.AspectRatio(), MakeCamera(orbit, player, alpha), drawList);
+            scene.Render(list, gpu.FrameIndex(), gpu.AspectRatio(), MakeCamera(orbit, player, playerMesh, alpha), drawList);
             gpu.EndFrame(/*vsync=*/true);
         }
 

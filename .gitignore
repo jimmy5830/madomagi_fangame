@@ -22,3 +22,7 @@
 
 # Shader build output
 *.cso
+
+# Blender auto-backups
+*.blend1
+*.blend2
