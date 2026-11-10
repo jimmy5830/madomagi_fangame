@@ -1,6 +1,12 @@
 # Game client: Win32 window + DirectX 12 renderer + network worker thread + dual-class gameplay.
 set(CLIENT_SOURCES
     src/main.cpp
+    # Platform
+    src/Platform/Window.h
+    src/Platform/Window.cpp
+    src/Platform/Input.h
+    src/Platform/Input.cpp
+    src/Platform/Clock.h
     # Gameplay / Classes
     src/Gameplay/PlayerClass.h
     src/Gameplay/PlayerClass.cpp

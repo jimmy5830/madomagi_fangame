@@ -10,6 +10,7 @@ Common/                         static lib shared by Client + Server
     Collision/Shapes.h          Segment, Sphere, Capsule, Obb
     Collision/Intersect.h       swept sphere vs capsule (Archer), OBB vs capsule (Swordsman)
     Game/CombatClass.h          ClassType + shared tuning (both sides read the same numbers)
+    Game/SimConfig.h            shared tick rate (client prediction == server GameRoom dt)
   tests/                        CommonTests + header-only TestHarness
 Server/
   src/Game/Combat/HitValidator  authoritative arrow sweep / slash arc / chain lightning
@@ -17,7 +18,8 @@ Server/
   tests/                        ServerTests
 Client/
   src/Gameplay/                 PlayerClass, FrostArcher, LightningSwordsman (attack intent -> packet)
-  src/main.cpp                  (Win32 loop, DX12 renderer, net worker: next)
+  src/Platform/                 Window (Win32 WndProc, DPI, resize), Input (Raw Input), Clock (QPC)
+  src/main.cpp                  fixed-timestep loop @60Hz (DX12 renderer, net worker: next)
 ```
 
 ## Build (CMake is the source of truth)

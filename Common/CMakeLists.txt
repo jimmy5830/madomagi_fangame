@@ -14,7 +14,8 @@ set(COMMON_SOURCES
     include/Common/Collision/Intersect.h
     src/Collision/Intersect.cpp
     # Game
-    include/Common/Game/CombatClass.h)
+    include/Common/Game/CombatClass.h
+    include/Common/Game/SimConfig.h)
 
 add_library(Common STATIC ${COMMON_SOURCES})
 add_library(Project::Common ALIAS Common)
