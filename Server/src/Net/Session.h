@@ -56,6 +56,8 @@ public:
     // Unique per connection (never reused while the server runs); 0 = not connected yet.
     [[nodiscard]] std::uint32_t Id() const noexcept { return m_id.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsConnected() const noexcept { return m_connected.load(std::memory_order_acquire); }
+    // Peer IPv4 address in network byte order, set once at connect. Valid while Id() != 0.
+    [[nodiscard]] std::uint32_t RemoteIPv4() const noexcept { return m_remoteIPv4; }
 
     // Thread-safe. Copies `packet` into a pooled slab and queues it. False when disconnected,
     // when the pool is exhausted, or when the per-session queue is full (session is kicked).
@@ -83,7 +85,7 @@ private:
     // ----- called by NetworkServer only -----
     void Init(NetworkServer& server, std::uint32_t index) noexcept;
     void BeginAccept(SOCKET socket) noexcept;
-    void MarkConnected(std::uint32_t id) noexcept;
+    void MarkConnected(std::uint32_t id, std::uint32_t remoteIPv4) noexcept;
     [[nodiscard]] bool PostRecv() noexcept;
     void OnRecvCompleted(DWORD bytes, bool success) noexcept;
     void OnSendCompleted(DWORD bytes, bool success) noexcept;
@@ -105,6 +107,7 @@ private:
     std::atomic<bool> m_connected{false};
     std::atomic<std::int32_t> m_pendingOps{0};
     bool m_notified = false; // OnConnected was delivered -> OnDisconnected owed
+    std::uint32_t m_remoteIPv4 = 0;
 
     OverlappedEx m_acceptOv{};
     OverlappedEx m_recvOv{};

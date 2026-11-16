@@ -78,6 +78,13 @@ struct S2C_PlayerState
     float yaw;
 };
 
+struct S2C_PlayerDespawn
+{
+    static constexpr PacketId kId = PacketId::S2C_PlayerDespawn;
+    PacketHeader header;
+    std::uint32_t playerId; // the player left the room; remove its entity
+};
+
 // ---------------------------------------------------------------------------
 // Frost Archer
 // ---------------------------------------------------------------------------
@@ -174,6 +181,7 @@ template <Packet T>
 static_assert(Packet<C2S_Login>);
 static_assert(Packet<S2C_LoginResult>);
 static_assert(Packet<S2C_PlayerSpawn>);
+static_assert(Packet<S2C_PlayerDespawn>);
 static_assert(Packet<C2S_MoveInput>);
 static_assert(Packet<S2C_PlayerState>);
 static_assert(Packet<C2S_FireArrow>);

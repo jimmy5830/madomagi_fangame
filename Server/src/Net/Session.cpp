@@ -30,8 +30,9 @@ void Session::BeginAccept(SOCKET socket) noexcept
     std::memset(&m_acceptOv.overlapped, 0, sizeof(OVERLAPPED));
 }
 
-void Session::MarkConnected(std::uint32_t id) noexcept
+void Session::MarkConnected(std::uint32_t id, std::uint32_t remoteIPv4) noexcept
 {
+    m_remoteIPv4 = remoteIPv4;
     m_id.store(id, std::memory_order_release);
     m_notified = true;
     m_connected.store(true, std::memory_order_release);

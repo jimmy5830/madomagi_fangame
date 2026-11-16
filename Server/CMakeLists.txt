@@ -11,6 +11,11 @@ set(SERVER_CORE_SOURCES
     src/Net/Session.cpp
     src/Net/NetworkServer.h
     src/Net/NetworkServer.cpp
+    # Game / Room (authoritative world, room thread)
+    src/Game/Room/GameRoom.h
+    src/Game/Room/GameRoom.cpp
+    src/Game/Room/GameRoomHandler.h
+    src/Game/Room/GameRoomHandler.cpp
     # Game / Combat
     src/Game/Combat/HitValidator.h
     src/Game/Combat/HitValidator.cpp)

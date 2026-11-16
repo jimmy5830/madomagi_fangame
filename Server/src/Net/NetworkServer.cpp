@@ -227,7 +227,12 @@ void NetworkServer::OnAcceptCompleted(Session& session, bool success)
         return;
     }
 
-    session.MarkConnected(m_nextSessionId.fetch_add(1, std::memory_order_relaxed));
+    SOCKADDR_IN peer{};
+    int peerLen = sizeof(peer);
+    const std::uint32_t remoteIPv4 =
+        getpeername(socket, reinterpret_cast<SOCKADDR*>(&peer), &peerLen) == 0 ? peer.sin_addr.S_un.S_addr : 0;
+
+    session.MarkConnected(m_nextSessionId.fetch_add(1, std::memory_order_relaxed), remoteIPv4);
     m_connectedCount.fetch_add(1, std::memory_order_relaxed);
     m_handler->OnConnected(session);
     (void)session.PostRecv();

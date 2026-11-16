@@ -3,6 +3,7 @@ set(COMMON_SOURCES
     # Core
     include/Common/Core/SpscRingBuffer.h
     include/Common/Core/LockFreeIndexStack.h
+    include/Common/Core/BoundedMpmcQueue.h
     # Net
     include/Common/Net/Protocol.h
     include/Common/Net/Packets.h
