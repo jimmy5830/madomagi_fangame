@@ -13,11 +13,16 @@ namespace client::renderer
 
 class GpuDevice;
 
+// Same byte layout as soulgem::SgmVertex (v2). Rigid primitives bind every vertex to palette bone 0 with weight 255,
+// so one skinning shader serves both static primitives and the skinned player.
 struct Vertex
 {
     float position[3];
     float normal[3];
+    std::uint8_t joints[4];
+    std::uint8_t weights[4];
 };
+static_assert(sizeof(Vertex) == 32);
 
 struct MeshData
 {

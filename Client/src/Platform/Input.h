@@ -14,6 +14,8 @@
 //   BeginFrame()        snapshot previous key state, publish the mouse delta accumulated since last frame
 //   ... PumpMessages()  WM_INPUT updates current state + accumulates delta
 //   IsDown / WasPressed / MouseDelta  queried by gameplay
+//                       WasPressed is latched from the events themselves, so a tap whose press and release both
+//                       land in one frame's message pump still reports its press (IsDown is already false again)
 //   ClearTransient()    after the first fixed tick of a frame, so edges are not re-fired by catch-up ticks
 
 #include <Windows.h>
@@ -49,14 +51,11 @@ public:
 
     // Virtual-key queries (VK_*, 'A'..'Z', '0'..'9'). Left/right modifiers are split: VK_LSHIFT, VK_RCONTROL, ...
     [[nodiscard]] bool IsDown(std::uint8_t vk) const noexcept { return m_keys[vk]; }
-    [[nodiscard]] bool WasPressed(std::uint8_t vk) const noexcept { return m_keys[vk] && !m_prevKeys[vk]; }
+    [[nodiscard]] bool WasPressed(std::uint8_t vk) const noexcept { return m_keyPresses[vk]; }
     [[nodiscard]] bool WasReleased(std::uint8_t vk) const noexcept { return !m_keys[vk] && m_prevKeys[vk]; }
 
     [[nodiscard]] bool IsDown(MouseButton b) const noexcept { return m_buttons[Index(b)]; }
-    [[nodiscard]] bool WasPressed(MouseButton b) const noexcept
-    {
-        return m_buttons[Index(b)] && !m_prevButtons[Index(b)];
-    }
+    [[nodiscard]] bool WasPressed(MouseButton b) const noexcept { return m_buttonPresses[Index(b)]; }
 
     // Raw device counts since the previous BeginFrame (not pixels; scale by sensitivity).
     [[nodiscard]] std::int32_t MouseDeltaX() const noexcept { return m_frameDeltaX; }
@@ -84,6 +83,9 @@ private:
     std::bitset<256> m_prevKeys;
     std::bitset<static_cast<std::size_t>(MouseButton::Count)> m_buttons;
     std::bitset<static_cast<std::size_t>(MouseButton::Count)> m_prevButtons;
+    // Up -> down transitions seen since BeginFrame (cleared by BeginFrame and ClearTransient).
+    std::bitset<256> m_keyPresses;
+    std::bitset<static_cast<std::size_t>(MouseButton::Count)> m_buttonPresses;
 
     // Accumulated by WM_INPUT, published to m_frame* in BeginFrame.
     std::int32_t m_accumDeltaX = 0;

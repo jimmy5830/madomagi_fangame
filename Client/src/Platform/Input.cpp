@@ -100,6 +100,25 @@ void Input::HandleKeyboard(const RAWKEYBOARD& kb) noexcept
         vk = extended ? VK_RMENU : VK_LMENU;
         break;
     default:
+        // With NumLock off Raw Input reports numpad digits as navigation keys (numpad 1 -> VK_END). The
+        // non-extended scan code is unique to the numpad, so map it back: numpad digits work either way.
+        if (!extended)
+        {
+            switch (kb.MakeCode)
+            {
+            case 0x52: vk = VK_NUMPAD0; break;
+            case 0x4F: vk = VK_NUMPAD1; break;
+            case 0x50: vk = VK_NUMPAD2; break;
+            case 0x51: vk = VK_NUMPAD3; break;
+            case 0x4B: vk = VK_NUMPAD4; break;
+            case 0x4C: vk = VK_NUMPAD5; break;
+            case 0x4D: vk = VK_NUMPAD6; break;
+            case 0x47: vk = VK_NUMPAD7; break;
+            case 0x48: vk = VK_NUMPAD8; break;
+            case 0x49: vk = VK_NUMPAD9; break;
+            default: break;
+            }
+        }
         break;
     }
     if (vk == 0 || vk > 0xFF)
@@ -107,6 +126,10 @@ void Input::HandleKeyboard(const RAWKEYBOARD& kb) noexcept
         return;
     }
 
+    if (!released && !m_keys[vk])
+    {
+        m_keyPresses[vk] = true; // held keys repeat their make code; only the first one is a press
+    }
     m_keys[vk] = !released;
 
     // Keep the generic modifier as "either side held" so IsDown(VK_SHIFT) also works.
@@ -130,6 +153,7 @@ void Input::HandleMouse(const RAWMOUSE& mouse) noexcept
     {
         if ((flags & kButtonFlags[i].down) != 0)
         {
+            m_buttonPresses[i] = m_buttonPresses[i] || !m_buttons[i];
             m_buttons[i] = true;
         }
         if ((flags & kButtonFlags[i].up) != 0)
@@ -158,6 +182,8 @@ void Input::BeginFrame() noexcept
 {
     m_prevKeys = m_keys;
     m_prevButtons = m_buttons;
+    m_keyPresses.reset();
+    m_buttonPresses.reset();
 
     m_frameDeltaX = m_accumDeltaX;
     m_frameDeltaY = m_accumDeltaY;
@@ -176,6 +202,8 @@ void Input::ClearTransient() noexcept
 {
     m_prevKeys = m_keys;
     m_prevButtons = m_buttons;
+    m_keyPresses.reset();
+    m_buttonPresses.reset();
     m_frameDeltaX = 0;
     m_frameDeltaY = 0;
     m_frameWheel = 0.0f;
@@ -217,6 +245,8 @@ void Input::ReleaseAll() noexcept
 {
     m_keys.reset();
     m_buttons.reset();
+    m_keyPresses.reset();
+    m_buttonPresses.reset();
     m_accumDeltaX = 0;
     m_accumDeltaY = 0;
     m_accumWheel = 0.0f;

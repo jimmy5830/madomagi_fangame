@@ -18,8 +18,9 @@ public:
         return game::ClassType::LightningSwordsman;
     }
 
-    [[nodiscard]] std::size_t TryPrimaryAttack(const AttackContext& ctx,
-                                               std::span<std::byte> sendBuffer) noexcept override;
+    // Slashes while the button is held, once per cooldown.
+    [[nodiscard]] std::size_t Tick(const AttackContext& ctx, const AttackInput& input, float dt,
+                                   std::span<std::byte> sendBuffer) noexcept override;
 };
 
 } // namespace client::gameplay

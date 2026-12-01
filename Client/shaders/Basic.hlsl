@@ -1,8 +1,12 @@
-// Basic lit shader for opaque primitives (player cube, world spheres).
+// Basic lit shader for skinned and rigid opaque meshes (player model, world spheres).
 //
 // Root signature (built in C++, SceneRenderer.cpp):
 //   b0  root CBV        FrameConstants  - once per frame
 //   b1  root constants  ObjectConstants - per draw (world matrix + color, 20 DWORDs)
+//   b2  root CBV        BonePalette     - per draw; identity for rigid meshes, a posed palette for skinned ones
+//
+// Vertices carry up to 4 bone influences. Rigid primitives use bone 0 with weight 1 and the identity palette,
+// so the same path renders them unchanged.
 //
 // Matrices are written by DirectXMath (row-vector convention), so they are declared row_major
 // and multiplied as mul(vector, matrix).
@@ -22,10 +26,18 @@ cbuffer ObjectConstants : register(b1)
     float4 g_color;
 };
 
+cbuffer BonePalette : register(b2)
+{
+    // Per bone: inverse bind * global pose. Only the first boneCount entries are read.
+    row_major float4x4 g_bones[256];
+};
+
 struct VSInput
 {
     float3 position : POSITION;
     float3 normal : NORMAL;
+    uint4 joints : BLENDINDICES;   // palette indices
+    float4 weights : BLENDWEIGHT;  // normalized from unorm8, sums to 1
 };
 
 struct PSInput
@@ -37,12 +49,20 @@ struct PSInput
 
 PSInput VSMain(VSInput input)
 {
+    // Linear blend skinning: the weighted sum of the bone matrices, then the usual world transform.
+    const float4x4 skin = g_bones[input.joints.x] * input.weights.x +
+                          g_bones[input.joints.y] * input.weights.y +
+                          g_bones[input.joints.z] * input.weights.z +
+                          g_bones[input.joints.w] * input.weights.w;
+
     PSInput output;
-    const float4 worldPos = mul(float4(input.position, 1.0f), g_world);
+    const float4 skinnedPos = mul(float4(input.position, 1.0f), skin);
+    const float4 worldPos = mul(skinnedPos, g_world);
     output.position = mul(worldPos, g_viewProj);
     output.worldPos = worldPos.xyz;
-    // Uniform scale + rotation only, so the upper 3x3 is a valid normal matrix.
-    output.normal = mul(input.normal, (float3x3)g_world);
+    // Skinning and uniform scale + rotation only, so the upper 3x3 is a valid normal matrix.
+    const float3 skinnedNormal = mul(input.normal, (float3x3)skin);
+    output.normal = mul(skinnedNormal, (float3x3)g_world);
     return output;
 }
 

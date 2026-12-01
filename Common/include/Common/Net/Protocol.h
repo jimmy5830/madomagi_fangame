@@ -51,6 +51,9 @@ enum class PacketId : std::uint16_t
     S2C_ChainLightning,    // octree-resolved chain jumps after a slash hit
     S2C_Pong,
     S2C_PlayerDespawn,     // a player left the room (appended: keeps earlier wire ids stable)
+    S2C_EnemySpawn,        // an enemy became visible (room start, respawn, or sent to a joining player)
+    S2C_EnemyState,        // authoritative enemy transform + hp + FSM state, 30 Hz
+    S2C_EnemyDespawn,      // an enemy died; it is no longer a target
     S2C_End,               // sentinel, not a real packet
 };
 

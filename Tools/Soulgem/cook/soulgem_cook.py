@@ -1,22 +1,32 @@
-"""Soulgem cook: .blend -> .sgm (Soulgem Mesh v1).
+"""Soulgem cook: .blend -> .sgm (Soulgem Mesh v2: skinned mesh, skeleton, animation clips).
 
 Runs inside Blender (headless):
 
     blender -b --factory-startup --python-exit-code 1 Model.blend \
-        --python soulgem_cook.py -- --out Model.sgm [--objects A,B] [--pivot feet] [--forward=-Y] [--scale 1.0]
+        --python soulgem_cook.py -- --out Model.sgm [--objects A,B] [--pivot feet] [--forward=-Y] \
+        [--scale 1.0] [--oneshot Jump,Attack]
 
 What it does, in order:
-  1. Evaluates the depsgraph, so modifiers (mirror, subdivision, ...) are applied exactly as Blender shows them.
-  2. Triangulates (loop triangles) and reads per-corner normals, which keeps sharp edges / custom normals.
-  3. Converts Blender space (right-handed, +Z up, -Y forward) into engine space
-     (left-handed, +Y up, +Z forward) and reverses triangle winding to match it.
-  4. Welds identical (position, normal) corners, groups triangles by material into submeshes.
-  5. Writes the binary layout described in Tools/Soulgem/include/Soulgem/SgmFormat.h.
+  1. Skeleton: the deform bones of the armature the meshes are bound to, parents before children.
+  2. Bind pose: the armature is switched to REST, so vertices and bone matrices describe the bind pose.
+  3. Skinning: per-vertex influences from vertex groups, top 4 by weight, unorm8 weights summing to 255.
+  4. Clips: every action is sampled at a fixed 30 fps through the depsgraph (constraints, IK and modifiers
+     are applied). Each bone is stored as a local translation + rotation relative to its parent bone.
+     Horizontal root motion is removed, so gameplay code moves the character instead of the clip.
+  5. Space: Blender (right-handed, +Z up, -Y forward) -> engine (left-handed, +Y up, +Z forward).
+     The same similarity transform C = T(-s*offset) * S(s) * A is applied to vertices and bones, so skinning
+     stays consistent. Triangle winding is reversed to match the engine's clockwise front faces.
+  6. Writes the binary layout described in Tools/Soulgem/include/Soulgem/SgmFormat.h.
 
-The struct formats below must stay byte-identical to SgmFormat.h (its static_asserts pin the sizes).
+Math conventions: the cook works with column vectors (numpy, 4x4). Everything written to the file is
+row-major with the row-vector convention (point * M), which is what DirectXMath and HLSL row_major expect.
+Quaternions follow DirectXMath's XMMatrixRotationQuaternion exactly; the cook verifies that round trip.
+
+The struct formats below must stay byte-identical to SgmFormat.h (the sizes are asserted at import).
 """
 
 import argparse
+import math
 import os
 import struct
 import sys
@@ -26,22 +36,35 @@ import bpy
 import numpy as np
 
 SGM_MAGIC = 0x4D454753  # "SGEM"
-SGM_VERSION_MAJOR = 1
-SGM_VERSION_MINOR = 0
+SGM_VERSION_MAJOR = 2
+SGM_VERSION_MINOR = 1  # 1: SgmBone.bindHead
 SGM_FLAG_INDEX32 = 1 << 0
+SGM_CLIP_FLAG_LOOP = 1 << 0
 SECTION_ALIGNMENT = 16
 MAX_NAME_LENGTH = 40
+MAX_BONE_NAME_LENGTH = 32
+MAX_BONES = 256
+CLIP_SAMPLE_RATE = 30
+WEIGHT_SUM = 255
+INFLUENCES = 4
 
-HEADER_FORMAT = "<IHHIIIIII3f3fQQQQII"  # SgmHeader, 96 bytes
-VERTEX_DTYPE = np.dtype([("position", "<f4", 3), ("normal", "<f4", 3)])  # SgmVertex, 24 bytes
-SUBMESH_FORMAT = "<II4f40s"  # SgmSubmesh, 64 bytes
+HEADER_FORMAT = "<IHH" + "I" * 8 + "3f3f" + "Q" * 6 + "IIQ"  # SgmHeader, 128 bytes
+VERTEX_DTYPE = np.dtype([("position", "<f4", 3), ("normal", "<f4", 3),
+                         ("joints", "u1", 4), ("weights", "u1", 4)])  # SgmVertex, 32 bytes
+SUBMESH_FORMAT = "<II4f40s"                       # SgmSubmesh, 64 bytes
+BONE_FORMAT = "<32si" + "3f" + "16f"            # SgmBone, 112 bytes (bindHead in v2.1)
+CLIP_FORMAT = "<32sIIIIQQ"                        # SgmClip, 64 bytes
+BONE_KEY_DTYPE = np.dtype([("translation", "<f4", 3), ("rotation", "<f4", 4), ("pad", "<f4")])  # 32 bytes
 
-assert struct.calcsize(HEADER_FORMAT) == 96
-assert VERTEX_DTYPE.itemsize == 24
+assert struct.calcsize(HEADER_FORMAT) == 128
+assert VERTEX_DTYPE.itemsize == 32
 assert struct.calcsize(SUBMESH_FORMAT) == 64
+assert struct.calcsize(BONE_FORMAT) == 112
+assert struct.calcsize(CLIP_FORMAT) == 64
+assert BONE_KEY_DTYPE.itemsize == 32
 
-# Blender (x, y, z) -> engine (x', y', z'). Swapping Y/Z turns +Z-up into +Y-up and flips handedness.
-# With the model facing -Y in Blender, a further 180-degree turn about up makes it face engine +Z.
+# Blender (x, y, z) -> engine (x', y', z') as a 3x3 matrix. Swapping Y/Z turns +Z-up into +Y-up and flips
+# handedness. With the model facing -Y in Blender, a further 180-degree turn about up makes it face engine +Z.
 AXIS_MATRICES = {
     "-Y": np.array([[-1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64),
     "+Y": np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]], dtype=np.float64),
@@ -62,12 +85,73 @@ def parse_args():
     parser.add_argument("--out", required=True, help="output .sgm path")
     parser.add_argument("--objects", default="", help="comma-separated object names (default: every renderable mesh)")
     parser.add_argument("--pivot", choices=("object", "feet", "center"), default="object",
-                        help="object: keep world origin; feet: bounds bottom-center at origin; center: bounds center")
+                        help="object: keep world origin; feet: bind-pose bounds bottom-center at origin; center: bounds center")
     parser.add_argument("--forward", choices=tuple(AXIS_MATRICES), default="-Y",
                         help="axis the model faces in Blender, written --forward=-Y; it will face engine +Z")
     parser.add_argument("--scale", type=float, default=1.0, help="uniform scale applied after conversion")
+    parser.add_argument("--oneshot", default="", help="comma-separated action names that do not loop (default: all loop)")
     return parser.parse_args(argv)
 
+
+# ----------------------------------------------------------------------------------------------- math helpers
+
+def translate(v):
+    m = np.eye(4)
+    m[:3, 3] = v
+    return m
+
+
+def dx_rotation_matrix(q):
+    """3x3 matrix exactly as DirectXMath's XMMatrixRotationQuaternion (row-vector convention)."""
+    x, y, z, w = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)],
+        [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)],
+        [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def quat_from_dx_rotation(r):
+    """Inverse of dx_rotation_matrix. `r` is a 3x3 rotation in the row-vector convention."""
+    r00, r01, r02 = r[0]
+    r10, r11, r12 = r[1]
+    r20, r21, r22 = r[2]
+    trace = r00 + r11 + r22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0  # s = 4w
+        w, x, y, z = 0.25 * s, (r12 - r21) / s, (r20 - r02) / s, (r01 - r10) / s
+    elif r00 > r11 and r00 > r22:
+        s = math.sqrt(1.0 + r00 - r11 - r22) * 2.0  # s = 4x
+        w, x, y, z = (r12 - r21) / s, 0.25 * s, (r01 + r10) / s, (r02 + r20) / s
+    elif r11 > r22:
+        s = math.sqrt(1.0 + r11 - r00 - r22) * 2.0  # s = 4y
+        w, x, y, z = (r20 - r02) / s, (r01 + r10) / s, 0.25 * s, (r12 + r21) / s
+    else:
+        s = math.sqrt(1.0 + r22 - r00 - r11) * 2.0  # s = 4z
+        w, x, y, z = (r01 - r10) / s, (r02 + r20) / s, (r12 + r21) / s, 0.25 * s
+    q = np.array([x, y, z, w])
+    return q / np.linalg.norm(q)
+
+
+def decompose_local(local):
+    """Column-vector local transform (rigid) -> (translation, quaternion xyzw). Verifies the round trip."""
+    rot = local[:3, :3]
+    if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-3) or abs(np.linalg.det(rot) - 1.0) > 1e-3:
+        raise CookError("a bone pose contains scale or shear; only rigid bone transforms can be skinned")
+    # Blender's float32 bone matrices carry ~1e-4 orthonormality noise (more after constraint chains such as
+    # SpineA's copy-rotation). Project to the nearest rotation first, so the round trip below checks the
+    # convention itself rather than that noise.
+    u, _, vt = np.linalg.svd(rot)
+    rot = u @ vt
+    t = local[:3, 3].copy()
+    q = quat_from_dx_rotation(rot.T)  # rot.T is the row-vector form
+    rebuilt = dx_rotation_matrix(q).T
+    if np.max(np.abs(rebuilt - rot)) > 1e-9:
+        raise CookError("internal: quaternion round trip does not match DirectXMath convention")
+    return t, q
+
+
+# ----------------------------------------------------------------------------------------------- scene reading
 
 def select_objects(names):
     if names:
@@ -83,6 +167,55 @@ def select_objects(names):
     if not objects:
         raise CookError("no mesh objects to cook")
     return sorted(objects, key=lambda o: o.name)  # deterministic output regardless of outliner order
+
+
+def find_armature(objects):
+    armatures = set()
+    for obj in objects:
+        for modifier in obj.modifiers:
+            if modifier.type == "ARMATURE" and modifier.object is not None:
+                armatures.add(modifier.object)
+    if len(armatures) > 1:
+        names = ", ".join(sorted(a.name for a in armatures))
+        raise CookError(f"meshes are bound to more than one armature: {names}")
+    return next(iter(armatures), None)
+
+
+def build_skeleton(armature):
+    """Deform bones as a palette: parents before children, parent = nearest deform ancestor (-1 for roots)."""
+    deform = {b.name: b for b in armature.data.bones if b.use_deform}
+    if not deform:
+        raise CookError(f"armature '{armature.name}' has no deform bones")
+
+    def nearest_deform_ancestor(bone):
+        parent = bone.parent
+        while parent is not None and parent.name not in deform:
+            parent = parent.parent
+        return parent
+
+    ordered, seen = [], set()
+
+    def visit(bone):
+        if bone.name in seen:
+            return
+        ancestor = nearest_deform_ancestor(bone)
+        if ancestor is not None:
+            visit(ancestor)
+        seen.add(bone.name)
+        ordered.append(bone)
+
+    for bone in armature.data.bones:
+        if bone.use_deform:
+            visit(bone)
+    if len(ordered) > MAX_BONES:
+        raise CookError(f"{len(ordered)} deform bones; the palette holds at most {MAX_BONES}")
+
+    index = {b.name: i for i, b in enumerate(ordered)}
+    parents = []
+    for bone in ordered:
+        ancestor = nearest_deform_ancestor(bone)
+        parents.append(index[ancestor.name] if ancestor is not None else -1)
+    return ordered, parents
 
 
 def material_color(material):
@@ -114,13 +247,47 @@ def read_corner_normals(mesh, corner_count):
     return normals.reshape(-1, 3)
 
 
-def extract(objects, axis):
-    """Returns per-corner positions/normals (engine space) and per-triangle global material ids."""
+def skin_vertices(obj, mesh, palette):
+    """Top-4 bone influences per vertex, quantized to unorm8 summing to exactly 255."""
+    count = len(mesh.vertices)
+    joints = np.zeros((count, INFLUENCES), dtype=np.uint8)
+    weights = np.zeros((count, INFLUENCES), dtype=np.uint8)
+    if not palette:  # static mesh: the single synthetic root bone
+        weights[:, 0] = WEIGHT_SUM
+        return joints, weights, 0
+
+    group_to_bone = {vg.index: palette[vg.name] for vg in obj.vertex_groups if vg.name in palette}
+    unweighted = 0
+    for vi, vertex in enumerate(mesh.vertices):
+        influences = []
+        for element in vertex.groups:
+            bone = group_to_bone.get(element.group)
+            if bone is not None and element.weight > 0.0:
+                influences.append((element.weight, bone))
+        influences.sort(key=lambda item: (-item[0], item[1]))
+        influences = influences[:INFLUENCES]
+        total = sum(w for w, _ in influences)
+        if total <= 0.0:
+            weights[vi, 0] = WEIGHT_SUM  # not driven by any deform bone: follow the root
+            unweighted += 1
+            continue
+        quantized = [int(round(w / total * WEIGHT_SUM)) for w, _ in influences]
+        quantized[0] += WEIGHT_SUM - sum(quantized)  # the rounding remainder goes to the largest weight
+        for k, ((_, bone), q) in enumerate(zip(influences, quantized)):
+            joints[vi, k] = bone
+            weights[vi, k] = q
+    return joints, weights, unweighted
+
+
+def extract(objects, axis, palette):
+    """Per-corner engine-space positions/normals (before scale and pivot), skinning and material ids."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
     material_keys = []  # global material list, index = submesh slot
     material_lookup = {}
     positions, normals, tri_materials, tri_corners = [], [], [], []
+    corner_joints, corner_weights = [], []
     corner_base = 0
+    unweighted_total = 0
 
     for obj in objects:
         evaluated = obj.evaluated_get(depsgraph)
@@ -143,6 +310,9 @@ def extract(objects, axis):
             co = co.reshape(-1, 3).astype(np.float64)
             corner_normals = read_corner_normals(mesh, len(mesh.loops)).astype(np.float64)
 
+            vertex_joints, vertex_weights, unweighted = skin_vertices(obj, mesh, palette)
+            unweighted_total += unweighted
+
             world = np.array(obj.matrix_world, dtype=np.float64)
             linear = world[:3, :3]
             normal_matrix = np.linalg.inv(linear).T  # correct for non-uniform object scale
@@ -152,6 +322,8 @@ def extract(objects, axis):
 
             positions.append(corner_pos @ axis.T)
             normals.append(corner_nrm @ axis.T)
+            corner_joints.append(vertex_joints[loop_vertex])
+            corner_weights.append(vertex_weights[loop_vertex])
 
             # Map this object's material slots onto the global material list (shared materials merge).
             slot_to_global = []
@@ -173,23 +345,124 @@ def extract(objects, axis):
 
     if not tri_corners:
         raise CookError("selected objects contain no faces")
+    if unweighted_total:
+        log(f"warning: {unweighted_total} vertices are not driven by any deform bone; they follow the root")
 
-    return (np.concatenate(positions), np.concatenate(normals), np.concatenate(tri_corners),
-            np.concatenate(tri_materials), material_keys)
+    return (np.concatenate(positions), np.concatenate(normals), np.concatenate(corner_joints),
+            np.concatenate(corner_weights), np.concatenate(tri_corners), np.concatenate(tri_materials),
+            material_keys)
 
 
-def apply_pivot(positions, pivot):
+def pivot_offset(positions, pivot):
+    """Pivot in unscaled engine space (bind pose). Scaling by s moves it to s * offset."""
     lo, hi = positions.min(axis=0), positions.max(axis=0)
     if pivot == "feet":
-        offset = np.array([(lo[0] + hi[0]) * 0.5, lo[1], (lo[2] + hi[2]) * 0.5])
-    elif pivot == "center":
-        offset = (lo + hi) * 0.5
+        return np.array([(lo[0] + hi[0]) * 0.5, lo[1], (lo[2] + hi[2]) * 0.5])
+    if pivot == "center":
+        return (lo + hi) * 0.5
+    return np.zeros(3)
+
+
+# ----------------------------------------------------------------------------------------------- animation
+
+class Clip:
+    def __init__(self, name, loop, keys):
+        self.name = name
+        self.loop = loop
+        self.keys = keys  # structured array, shape (frameCount, boneCount)
+
+
+def action_fcurves(action):
+    """F-curves of an action, for both the layered (4.4+) and the legacy action API."""
+    if hasattr(action, "layers"):
+        for layer in action.layers:
+            for strip in layer.strips:
+                for channelbag in getattr(strip, "channelbags", []):
+                    yield from channelbag.fcurves
     else:
-        offset = np.zeros(3)
-    return positions - offset
+        yield from action.fcurves
 
 
-def build_mesh(positions, normals, tri_corners, tri_materials):
+def action_bone_names(action):
+    names = set()
+    for fcurve in action_fcurves(action):
+        path = fcurve.data_path
+        if path.startswith('pose.bones["'):
+            names.add(path.split('"')[1])
+    return names
+
+
+def sample_clips(armature, bones, parents, scene, to_engine, from_engine, oneshot):
+    """Samples every action at a fixed 30 fps. Returns Clip objects in engine space, root motion removed."""
+    fps = scene.render.fps / scene.render.fps_base
+    arm_world = np.array(armature.matrix_world, dtype=np.float64)
+    root = parents.index(-1)  # the first root in palette order drives the horizontal root motion
+    anim = armature.animation_data if armature.animation_data is not None else armature.animation_data_create()
+    original_action = anim.action
+    armature_bones = {b.name for b in armature.data.bones}
+    clips = []
+    try:
+        armature.data.pose_position = "POSE"
+        for action in sorted(bpy.data.actions, key=lambda a: a.name):
+            start, end = action.frame_range
+            if end <= start:
+                continue
+            targets = action_bone_names(action)
+            missing = sorted(targets - armature_bones)
+            if targets and len(missing) == len(targets):
+                # Keyed for a different rig: it would bake to a static bind pose, so leave it out of the file.
+                log(f"warning: action '{action.name}' animates none of the armature's bones "
+                    f"(missing: {', '.join(missing[:4])}...); skipped")
+                continue
+            elif missing:
+                log(f"warning: action '{action.name}' animates missing bones: {', '.join(missing)}")
+            loop = action.name not in oneshot
+            duration = (end - start) / fps
+            count = max(1, round(duration * CLIP_SAMPLE_RATE)) + (0 if loop else 1)
+            anim.action = action
+            # Blender 4.4+ actions are slotted: the armature must be bound to the action's slot as well.
+            if action.slots:
+                anim.action_slot = action.slots[0]
+
+            poses = []
+            for k in range(count):
+                frame = start + k * fps / CLIP_SAMPLE_RATE
+                whole = math.floor(frame)
+                scene.frame_set(whole, subframe=frame - whole)
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                arm_eval = armature.evaluated_get(depsgraph)
+                poses.append([arm_world @ np.array(arm_eval.pose.bones[b.name].matrix, dtype=np.float64)
+                              for b in bones])
+
+            # Root motion: remove the horizontal (Blender X/Y) displacement of the root relative to frame 0.
+            # Blender's Z is up, so the horizontal plane is X and Y here; the engine's XZ comes out of to_engine.
+            base = poses[0][root][:3, 3].copy()
+            keys = np.zeros((count, len(bones)), dtype=BONE_KEY_DTYPE)
+            drift = None
+            for f, mats in enumerate(poses):
+                delta = mats[root][:3, 3] - base
+                drift = delta
+                delta[2] = 0.0
+                strip = translate(-delta)
+                engine = [to_engine @ (strip @ m) @ from_engine for m in mats]
+                for i, parent in enumerate(parents):
+                    local = engine[i] if parent < 0 else np.linalg.inv(engine[parent]) @ engine[i]
+                    t, q = decompose_local(local)
+                    keys["translation"][f, i] = t
+                    keys["rotation"][f, i] = q
+            clips.append(Clip(action.name, loop, keys))
+            spread = float(np.abs(keys["rotation"] - keys["rotation"][0]).max())
+            log(f"clip '{action.name}': {count} frames at {CLIP_SAMPLE_RATE} fps, "
+                f"{'loop' if loop else 'one-shot'}, pose change {spread:.3f}, "
+                f"root drift removed ({drift[0]:.2f}, {drift[1]:.2f}) m")
+    finally:
+        anim.action = original_action
+    return clips
+
+
+# ----------------------------------------------------------------------------------------------- mesh + file
+
+def build_mesh(positions, normals, joints, weights, tri_corners, tri_materials):
     lengths = np.linalg.norm(normals, axis=1, keepdims=True)
     normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 1e-12)
 
@@ -202,10 +475,12 @@ def build_mesh(positions, normals, tri_corners, tri_materials):
     tri_corners = tri_corners[order]
     tri_materials = tri_materials[order]
 
-    # Weld corners that are bit-identical in (position, normal); keep first-use order for vertex cache locality.
+    # Weld corners that are bit-identical in (position, normal, skin); keep first-use order for cache locality.
     corners = np.empty(len(positions), dtype=VERTEX_DTYPE)
     corners["position"] = positions.astype(np.float32)
     corners["normal"] = normals.astype(np.float32)
+    corners["joints"] = joints
+    corners["weights"] = weights
     raw = corners.view(np.dtype((np.void, VERTEX_DTYPE.itemsize)))
     _, first_index, inverse = np.unique(raw, return_index=True, return_inverse=True)
     inverse = inverse.reshape(-1)
@@ -241,31 +516,51 @@ def source_crc32():
     return crc & 0xFFFFFFFF
 
 
-def write_sgm(path, vertices, indices, submeshes):
+def write_sgm(path, vertices, indices, submeshes, bone_names, bone_parents, bind_heads, inverse_binds, clips):
     index32 = len(vertices) > 0xFFFF
     index_array = indices.astype("<u4" if index32 else "<u2")
     header_size = struct.calcsize(HEADER_FORMAT)
 
+    bone_blob = b"".join(
+        struct.pack(BONE_FORMAT, name.encode("utf-8")[:MAX_BONE_NAME_LENGTH], parent, *head.tolist(),
+                    *ib.reshape(-1).tolist())
+        for name, parent, head, ib in zip(bone_names, bone_parents, bind_heads, inverse_binds))
+    submesh_blob = b"".join(submeshes)
+
     vertex_offset = align(header_size)
     index_offset = align(vertex_offset + vertices.nbytes)
     submesh_offset = align(index_offset + index_array.nbytes)
-    file_size = submesh_offset + sum(len(s) for s in submeshes)
+    bone_offset = align(submesh_offset + len(submesh_blob))
+    clip_offset = align(bone_offset + len(bone_blob))
+    cursor = align(clip_offset + len(clips) * struct.calcsize(CLIP_FORMAT))
+    key_offsets = []
+    for clip in clips:
+        key_offsets.append(cursor)
+        cursor = align(cursor + clip.keys.nbytes)
+    file_size = cursor
+
+    clip_blob = b"".join(
+        struct.pack(CLIP_FORMAT, clip.name.encode("utf-8")[:MAX_BONE_NAME_LENGTH], clip.keys.shape[0],
+                    clip.keys.shape[1], CLIP_SAMPLE_RATE, SGM_CLIP_FLAG_LOOP if clip.loop else 0, key_offset, 0)
+        for clip, key_offset in zip(clips, key_offsets))
 
     positions = vertices["position"]
     header = struct.pack(
         HEADER_FORMAT, SGM_MAGIC, SGM_VERSION_MAJOR, SGM_VERSION_MINOR, header_size,
         SGM_FLAG_INDEX32 if index32 else 0, len(vertices), VERTEX_DTYPE.itemsize, len(index_array), len(submeshes),
+        len(bone_names), len(clips),
         *positions.min(axis=0).tolist(), *positions.max(axis=0).tolist(),
-        vertex_offset, index_offset, submesh_offset, file_size, source_crc32(), 0)
+        vertex_offset, index_offset, submesh_offset, bone_offset, clip_offset, file_size, source_crc32(), 0, 0)
 
     blob = bytearray(file_size)
     blob[0:header_size] = header
     blob[vertex_offset:vertex_offset + vertices.nbytes] = vertices.tobytes()
     blob[index_offset:index_offset + index_array.nbytes] = index_array.tobytes()
-    cursor = submesh_offset
-    for submesh in submeshes:
-        blob[cursor:cursor + len(submesh)] = submesh
-        cursor += len(submesh)
+    blob[submesh_offset:submesh_offset + len(submesh_blob)] = submesh_blob
+    blob[bone_offset:bone_offset + len(bone_blob)] = bone_blob
+    blob[clip_offset:clip_offset + len(clip_blob)] = clip_blob
+    for clip, key_offset in zip(clips, key_offsets):
+        blob[key_offset:key_offset + clip.keys.nbytes] = clip.keys.tobytes()
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     temp_path = path + ".tmp"
@@ -276,18 +571,59 @@ def write_sgm(path, vertices, indices, submeshes):
 
 def main():
     args = parse_args()
+    scene = bpy.context.scene
     objects = select_objects(args.objects)
+    armature = find_armature(objects)
+    axis = AXIS_MATRICES[args.forward]
+    scale = args.scale
 
-    positions, normals, tri_corners, tri_materials, material_keys = extract(objects, AXIS_MATRICES[args.forward])
-    positions = apply_pivot(positions * args.scale, args.pivot)
-    vertices, indices, tri_materials = build_mesh(positions, normals, tri_corners, tri_materials)
+    if armature is not None:
+        bones, parents = build_skeleton(armature)
+        bone_names = [b.name for b in bones]
+        palette = {name: i for i, name in enumerate(bone_names)}
+        original_pose_position = armature.data.pose_position
+        armature.data.pose_position = "REST"
+        bpy.context.view_layer.update()
+    else:
+        bones, parents = [], [-1]
+        bone_names, palette = ["Root"], {}
+        original_pose_position = None
+
+    positions_u, normals, joints, weights, tri_corners, tri_materials, material_keys = extract(objects, axis, palette)
+    offset = pivot_offset(positions_u, args.pivot)
+
+    # Similarity transform from Blender world space to the engine: C = T(-s*offset) * S(s) * A.
+    to_engine = np.eye(4)
+    to_engine[:3, :3] = scale * axis
+    to_engine[:3, 3] = -scale * offset
+    from_engine = np.linalg.inv(to_engine)
+    positions = positions_u * scale - scale * offset
+
+    vertices, indices, tri_materials = build_mesh(positions, normals, joints, weights, tri_corners, tri_materials)
     submeshes = build_submeshes(tri_materials, material_keys)
-    write_sgm(args.out, vertices, indices, submeshes)
+
+    if armature is not None:
+        arm_world = np.array(armature.matrix_world, dtype=np.float64)
+        inverse_binds, bind_heads = [], []
+        for bone in bones:
+            bind_world = arm_world @ np.array(bone.matrix_local, dtype=np.float64)
+            bind_engine = to_engine @ bind_world @ from_engine
+            inverse_binds.append(np.linalg.inv(bind_engine).T.astype(np.float32))  # row-major
+            bind_heads.append((to_engine @ bind_world[:, 3])[:3].astype(np.float32))  # head = bone origin
+        clips = sample_clips(armature, bones, parents, scene, to_engine, from_engine,
+                             {n.strip() for n in args.oneshot.split(",") if n.strip()})
+        armature.data.pose_position = original_pose_position
+    else:
+        inverse_binds = [np.eye(4, dtype=np.float32)]
+        bind_heads = [np.zeros(3, dtype=np.float32)]
+        clips = []
+
+    write_sgm(args.out, vertices, indices, submeshes, bone_names, parents, bind_heads, inverse_binds, clips)
 
     size = vertices["position"].max(axis=0) - vertices["position"].min(axis=0)
     log(f"cooked {len(objects)} object(s) -> {args.out}")
     log(f"  {len(vertices)} vertices, {len(indices) // 3} triangles, {len(submeshes)} submesh(es), "
-        f"size {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m")
+        f"{len(bone_names)} bones, {len(clips)} clip(s), size {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
-#include "Game/Combat/HitValidator.h"
+#include "Common/Combat/HitValidator.h"
 
 #include "Common/Collision/Intersect.h"
 #include "Common/Game/CombatClass.h"
 
 #include <algorithm>
 
-namespace server::combat
+namespace combat
 {
 
 using game::CharacterBounds;
@@ -136,4 +136,4 @@ std::size_t ResolveChainLightning(std::uint32_t attackerId, std::uint32_t origin
     return count;
 }
 
-} // namespace server::combat
+} // namespace combat

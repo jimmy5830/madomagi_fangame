@@ -9,6 +9,12 @@
 namespace client::renderer
 {
 
+namespace
+{
+// Primitives are unskinned: all weight on palette bone 0, which the renderer keeps as the identity.
+constexpr std::uint8_t kRigidWeight = 255;
+} // namespace
+
 MeshData GenerateCube()
 {
     struct Face
@@ -38,6 +44,7 @@ MeshData GenerateCube()
                     0.5f * (face.normal[axis] + corner[0] * face.u[axis] + corner[1] * face.v[axis]);
                 vertex.normal[axis] = face.normal[axis];
             }
+            vertex.weights[0] = kRigidWeight;
             mesh.vertices.push_back(vertex);
         }
         // DX default front face is clockwise in screen space.
@@ -64,7 +71,15 @@ MeshData GenerateSphere(std::uint32_t slices, std::uint32_t stacks)
             const float theta = 2.0f * std::numbers::pi_v<float> * static_cast<float>(slice) / static_cast<float>(slices);
             const float x = ring * std::cos(theta);
             const float z = ring * std::sin(theta);
-            mesh.vertices.push_back({{x, y, z}, {x, y, z}});
+            Vertex vertex{};
+            vertex.position[0] = x;
+            vertex.position[1] = y;
+            vertex.position[2] = z;
+            vertex.normal[0] = x;
+            vertex.normal[1] = y;
+            vertex.normal[2] = z;
+            vertex.weights[0] = kRigidWeight;
+            mesh.vertices.push_back(vertex);
         }
     }
 

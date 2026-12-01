@@ -7,6 +7,7 @@
 // rebuilds the hit volume from its own authoritative transform and validates it.
 
 #include "Common/Game/CombatClass.h"
+#include "Common/Game/EnemyArchetype.h"
 #include "Common/Math/MathTypes.h"
 #include "Common/Net/Protocol.h"
 
@@ -64,6 +65,14 @@ struct C2S_MoveInput
     float moveX; // [-1, 1]
     float moveZ; // [-1, 1]
     float yaw;   // radians
+    std::uint8_t buttons; // MoveButton bits; edge-triggered actions (jump) are set only on the press
+};
+
+// C2S_MoveInput::buttons bits.
+enum MoveButton : std::uint8_t
+{
+    kMoveButtonJump = 1u << 0,   // edge: set on the tick Space was pressed
+    kMoveButtonSprint = 1u << 1, // level: set while Left Shift is held (run instead of walk)
 };
 
 struct S2C_PlayerState
@@ -86,6 +95,39 @@ struct S2C_PlayerDespawn
 };
 
 // ---------------------------------------------------------------------------
+// Enemies (server-owned; ids carry game::kEnemyIdFlag)
+// ---------------------------------------------------------------------------
+struct S2C_EnemySpawn
+{
+    static constexpr PacketId kId = PacketId::S2C_EnemySpawn;
+    PacketHeader header;
+    std::uint32_t enemyId;
+    game::EnemyArchetypeId archetype; // everything kind-specific is looked up in game::kEnemyArchetypes
+    Vec3 position;                    // feet
+    float yaw;
+    std::uint16_t hp;
+};
+
+struct S2C_EnemyState
+{
+    static constexpr PacketId kId = PacketId::S2C_EnemyState;
+    PacketHeader header;
+    std::uint32_t enemyId;
+    std::uint32_t serverTick;
+    Vec3 position;
+    float yaw;
+    std::uint16_t hp;
+    game::EnemyStateId state;
+};
+
+struct S2C_EnemyDespawn
+{
+    static constexpr PacketId kId = PacketId::S2C_EnemyDespawn;
+    PacketHeader header;
+    std::uint32_t enemyId;
+};
+
+// ---------------------------------------------------------------------------
 // Frost Archer
 // ---------------------------------------------------------------------------
 struct C2S_FireArrow
@@ -102,9 +144,11 @@ struct S2C_ArrowHit
     static constexpr PacketId kId = PacketId::S2C_ArrowHit;
     PacketHeader header;
     std::uint32_t shooterId;
+    std::uint32_t inputSeq; // the shooter's C2S_FireArrow::inputSeq: which predicted arrow this is
     std::uint32_t targetId;
     std::uint16_t damage;
     Vec3 impactPosition; // spawn point of the GPU frost shard burst
+    float timeOfImpact;  // [0, 1] along the kMaxRange path; flight time = timeOfImpact * kMaxRange / kArrowSpeed
 };
 
 // ---------------------------------------------------------------------------
@@ -184,6 +228,9 @@ static_assert(Packet<S2C_PlayerSpawn>);
 static_assert(Packet<S2C_PlayerDespawn>);
 static_assert(Packet<C2S_MoveInput>);
 static_assert(Packet<S2C_PlayerState>);
+static_assert(Packet<S2C_EnemySpawn>);
+static_assert(Packet<S2C_EnemyState>);
+static_assert(Packet<S2C_EnemyDespawn>);
 static_assert(Packet<C2S_FireArrow>);
 static_assert(Packet<S2C_ArrowHit>);
 static_assert(Packet<C2S_SwordSlash>);

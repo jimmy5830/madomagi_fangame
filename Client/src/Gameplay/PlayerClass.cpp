@@ -1,6 +1,7 @@
 #include "Gameplay/PlayerClass.h"
 
 #include "Common/Net/Packets.h"
+#include "Gameplay/Characters/CharacterBase.h"
 #include "Gameplay/FrostArcher.h"
 #include "Gameplay/LightningSwordsman.h"
 
@@ -38,14 +39,77 @@ std::unique_ptr<PlayerClass> CreatePlayerClass(game::ClassType type)
     }
 }
 
-std::size_t FrostArcher::TryPrimaryAttack(const AttackContext& ctx, std::span<std::byte> sendBuffer) noexcept
+std::unique_ptr<PlayerClass> CreatePlayerClass(const CharacterBase& character)
 {
+    return CreatePlayerClass(character.DefaultClass());
+}
+
+// ----- Frost Archer -----------------------------------------------------------
+void FrostArcher::Enter(BowState state) noexcept
+{
+    m_state = state;
+    m_stateSeconds = 0.0f;
+}
+
+std::size_t FrostArcher::Tick(const AttackContext& ctx, const AttackInput& input, float dt,
+                              std::span<std::byte> sendBuffer) noexcept
+{
+    m_stateSeconds += dt;
+    m_drawQueued = (m_drawQueued || input.pressed) && input.down && !input.cancel;
+
+    if (input.cancel)
+    {
+        if (m_state == BowState::Draw || m_state == BowState::Hold)
+        {
+            Enter(BowState::Idle); // Esc: the arrow is put away, nothing is fired
+        }
+        return 0;
+    }
+
+    switch (m_state)
+    {
+    case BowState::Idle:
+        if (m_drawQueued && IsOffCooldown(ctx.nowMs))
+        {
+            m_drawQueued = false;
+            Enter(BowState::Draw);
+        }
+        return 0;
+
+    case BowState::Draw:
+    case BowState::Hold:
+        if (input.down)
+        {
+            if (m_state == BowState::Draw && m_stateSeconds >= kDrawSeconds)
+            {
+                Enter(BowState::Hold);
+            }
+            return 0;
+        }
+        break; // released: fire below
+
+    case BowState::Release:
+        if (m_stateSeconds >= kReleaseSeconds)
+        {
+            Enter(BowState::Recover);
+        }
+        return 0;
+
+    case BowState::Recover:
+        if (m_stateSeconds >= kRecoverSeconds)
+        {
+            Enter(BowState::Idle);
+        }
+        return 0;
+    }
+
+    // The release: the arrow leaves now, and the cooldown starts from this moment.
+    Enter(BowState::Release);
     if (sendBuffer.size() < sizeof(net::C2S_FireArrow) ||
         !ConsumeCooldown(ctx.nowMs, game::FrostArcherTuning::kCooldownMs))
     {
         return 0;
     }
-
     auto packet = net::MakePacket<net::C2S_FireArrow>();
     packet.inputSeq = ctx.inputSeq;
     packet.clientTick = ctx.clientTick;
@@ -53,9 +117,40 @@ std::size_t FrostArcher::TryPrimaryAttack(const AttackContext& ctx, std::span<st
     return WritePacket(packet, sendBuffer);
 }
 
-std::size_t LightningSwordsman::TryPrimaryAttack(const AttackContext& ctx, std::span<std::byte> sendBuffer) noexcept
+MovementLimits FrostArcher::Limits() const noexcept
 {
-    if (sendBuffer.size() < sizeof(net::C2S_SwordSlash) ||
+    switch (m_state)
+    {
+    case BowState::Draw:
+    case BowState::Hold:
+        return {.allowRun = false, .allowJump = false, .faceAim = true};
+    case BowState::Release:
+        return {.allowRun = true, .allowJump = true, .faceAim = true}; // follow-through still faces the shot
+    default:
+        return {};
+    }
+}
+
+ActionPose FrostArcher::Pose() const noexcept
+{
+    switch (m_state)
+    {
+    case BowState::Draw:
+        return ActionPose::BowDraw;
+    case BowState::Hold:
+        return ActionPose::BowHold;
+    case BowState::Release:
+        return ActionPose::BowRelease;
+    default:
+        return ActionPose::None; // Recover fades the layer out
+    }
+}
+
+// ----- Lightning Swordsman ------------------------------------------------------
+std::size_t LightningSwordsman::Tick(const AttackContext& ctx, const AttackInput& input, float /*dt*/,
+                                     std::span<std::byte> sendBuffer) noexcept
+{
+    if (!input.down || input.cancel || sendBuffer.size() < sizeof(net::C2S_SwordSlash) ||
         !ConsumeCooldown(ctx.nowMs, game::LightningSwordsmanTuning::kCooldownMs))
     {
         return 0;

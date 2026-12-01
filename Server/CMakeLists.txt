@@ -15,10 +15,8 @@ set(SERVER_CORE_SOURCES
     src/Game/Room/GameRoom.h
     src/Game/Room/GameRoom.cpp
     src/Game/Room/GameRoomHandler.h
-    src/Game/Room/GameRoomHandler.cpp
-    # Game / Combat
-    src/Game/Combat/HitValidator.h
-    src/Game/Combat/HitValidator.cpp)
+    src/Game/Room/GameRoomHandler.cpp)
+# Hit validation (Common/Combat) and the enemy pool + FSM (Common/Game) are shared with the offline client.
 
 add_library(ServerCore STATIC ${SERVER_CORE_SOURCES})
 add_library(Project::ServerCore ALIAS ServerCore)

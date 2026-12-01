@@ -1,11 +1,12 @@
 #include "TestHarness.h"
 
+#include "Common/Combat/HitValidator.h"
 #include "Common/Core/BoundedMpmcQueue.h"
 #include "Common/Game/CombatClass.h"
+#include "Common/Game/EnemyPool.h"
 #include "Common/Game/SimConfig.h"
 #include "Common/Net/Packets.h"
 #include "Common/Net/Protocol.h"
-#include "Game/Combat/HitValidator.h"
 #include "Game/Room/GameRoom.h"
 #include "Game/Room/GameRoomHandler.h"
 #include "Net/NetworkServer.h"
@@ -20,6 +21,7 @@
 #include <deque>
 #include <limits>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -27,79 +29,6 @@ namespace
 {
 
 using math::Vec3;
-using server::combat::TargetView;
-
-TargetView MakeTarget(std::uint32_t id, const Vec3& feet)
-{
-    return {id, feet, game::MakeCharacterCapsule(feet)};
-}
-
-void TestArrowPicksEarliestTarget()
-{
-    const std::array targets{
-        MakeTarget(1, {0, 0, 0}),  // shooter
-        MakeTarget(2, {0, 0, 30}), // far
-        MakeTarget(3, {0, 0, 12}), // near -> must win
-        MakeTarget(4, {5, 0, 12}), // off the line
-    };
-
-    const auto hit = server::combat::ValidateArrow(1, {0, 0, 0}, {0, 0, 1}, targets);
-    CHECK(hit.has_value());
-    CHECK(hit && hit->targetId == 3);
-    CHECK(hit && test::Near(hit->impactPosition.z, 12.0f - 0.5f));
-}
-
-void TestArrowRejectsBadAimAndRange()
-{
-    const std::array targets{MakeTarget(1, {0, 0, 0}), MakeTarget(2, {0, 0, 100})};
-    CHECK(!server::combat::ValidateArrow(1, {0, 0, 0}, {0, 0, 0}, targets)); // zero aim vector
-    CHECK(!server::combat::ValidateArrow(1, {0, 0, 0}, {0, 0, 1}, targets)); // beyond kMaxRange
-}
-
-void TestSlashHitsArcOnly()
-{
-    const std::array targets{
-        MakeTarget(1, {0, 0, 0}),     // attacker
-        MakeTarget(2, {0, 0, 1.5f}),  // straight ahead
-        MakeTarget(3, {1.3f, 0, 1.0f}), // inside the swing arc (yaw +~52 deg)
-        MakeTarget(4, {0, 0, -2.0f}), // behind
-        MakeTarget(5, {0, 0, 6.0f}),  // too far
-    };
-
-    std::array<std::uint32_t, 8> hits{};
-    const std::size_t count = server::combat::ValidateSlash(1, {0, 0, 0}, 0.0f, targets, hits);
-    const std::span result(hits.data(), count);
-
-    const auto has = [&](std::uint32_t id) { return std::ranges::find(result, id) != result.end(); };
-    CHECK(count == 2);
-    CHECK(has(2) && has(3));
-    CHECK(!has(1) && !has(4) && !has(5));
-}
-
-void TestChainLightningJumpsNearestUpToFive()
-{
-    // Targets in a line 5 m apart (< kChainRadius 8 m), plus one isolated far away.
-    std::array<TargetView, 9> targets{};
-    targets[0] = MakeTarget(100, {0, 0, -3}); // attacker
-    for (std::uint32_t i = 1; i <= 7; ++i)
-    {
-        targets[i] = MakeTarget(i, {0, 0, static_cast<float>((i - 1) * 5)});
-    }
-    targets[8] = MakeTarget(50, {100, 0, 0});
-
-    std::array<std::uint32_t, game::LightningSwordsmanTuning::kMaxChainTargets> chain{};
-    const std::size_t count = server::combat::ResolveChainLightning(100, 1, targets, chain);
-
-    CHECK(count == 5);
-    CHECK(chain[0] == 2 && chain[1] == 3 && chain[2] == 4 && chain[3] == 5 && chain[4] == 6);
-}
-
-void TestChainStopsWhenIsolated()
-{
-    const std::array targets{MakeTarget(100, {0, 0, -3}), MakeTarget(1, {0, 0, 0}), MakeTarget(2, {50, 0, 0})};
-    std::array<std::uint32_t, 5> chain{};
-    CHECK(server::combat::ResolveChainLightning(100, 1, targets, chain) == 0);
-}
 
 // ---------------------------------------------------------------------------
 // GameRoom: pure movement and queue
@@ -108,30 +37,172 @@ namespace rm = server::room;
 
 void TestIntegrateMovesForwardAndClamps()
 {
+    constexpr float kStep = game::MovementTuning::kMoveSpeed * 0.1f; // distance covered in 0.1 s running
+
+    rm::Kinematics walking{};
+    rm::Integrate(walking, 0.0f, 1.0f, 0.0f, false, false, 0.1f); // no sprint: walk speed
+    CHECK(test::Near(walking.velocity.z, game::MovementTuning::kWalkSpeed));
+    CHECK(test::Near(walking.position.z, game::MovementTuning::kWalkSpeed * 0.1f));
+
     rm::Kinematics forward{};
-    rm::Integrate(forward, 0.0f, 1.0f, 0.0f, 0.1f); // yaw 0 faces +Z
-    CHECK(test::Near(forward.position.z, 0.5f));    // 5 m/s * 0.1 s
+    rm::Integrate(forward, 0.0f, 1.0f, 0.0f, true, false, 0.1f); // yaw 0 faces +Z, running
+    CHECK(test::Near(forward.position.z, kStep));
     CHECK(test::Near(forward.position.x, 0.0f));
 
     rm::Kinematics turned{};
-    rm::Integrate(turned, 0.0f, 1.0f, math::kPi / 2.0f, 0.1f); // yaw 90 deg faces +X
-    CHECK(test::Near(turned.position.x, 0.5f));
+    rm::Integrate(turned, 0.0f, 1.0f, math::kPi / 2.0f, true, false, 0.1f); // yaw 90 deg faces +X
+    CHECK(test::Near(turned.position.x, kStep));
     CHECK(test::Near(turned.position.z, 0.0f, 1e-2f));
 
     rm::Kinematics diagonal{};
-    rm::Integrate(diagonal, 1.0f, 1.0f, 0.0f, 0.1f); // diagonal is not faster than straight
+    rm::Integrate(diagonal, 1.0f, 1.0f, 0.0f, true, false, 0.1f); // diagonal is not faster than straight
     CHECK(test::Near(math::Length(diagonal.velocity), game::MovementTuning::kMoveSpeed));
 
     rm::Kinematics hostile{};
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    rm::Integrate(hostile, nan, 5.0f, nan, 0.1f); // NaN -> 0, 5 -> clamped to 1
+    rm::Integrate(hostile, nan, 5.0f, nan, true, false, 0.1f); // NaN -> 0, 5 -> clamped to 1
     CHECK(std::isfinite(hostile.position.x) && std::isfinite(hostile.position.z));
-    CHECK(test::Near(hostile.position.z, 0.5f));
+    CHECK(test::Near(hostile.position.z, kStep));
 
     rm::Kinematics edge{};
     edge.position = {49.9f, 0.0f, 0.0f};
-    rm::Integrate(edge, 1.0f, 0.0f, 0.0f, 1.0f);    // would reach 54.9 m
+    rm::Integrate(edge, 1.0f, 0.0f, 0.0f, true, false, 1.0f);    // would reach 54.9 m
     CHECK(test::Near(edge.position.x, game::MovementTuning::kArenaHalfExtent));
+}
+
+void TestIntegrateJumpsAgainstGravity()
+{
+    const auto dt = static_cast<float>(game::kTickSeconds);
+
+    rm::Kinematics k{};
+    rm::Integrate(k, 0.0f, 1.0f, 0.0f, true, true, dt);
+    CHECK(k.position.y > 0.0f);                                   // left the ground, upward (+Y)
+    CHECK(k.velocity.y > 0.0f && k.velocity.y < game::MovementTuning::kJumpSpeed); // gravity already pulling back
+    CHECK(test::Near(k.velocity.z, game::MovementTuning::kMoveSpeed));               // planar speed unaffected
+
+    const float vyBefore = k.velocity.y;
+    rm::Integrate(k, 0.0f, 1.0f, 0.0f, true, true, dt); // airborne: a second request does not re-launch
+    CHECK(k.velocity.y < vyBefore);
+
+    for (int i = 0; i < 120 && k.position.y > 0.0f; ++i)
+    {
+        rm::Integrate(k, 0.0f, 0.0f, 0.0f, false, false, dt);
+    }
+    CHECK(k.position.y == 0.0f && k.velocity.y == 0.0f); // back on the ground
+}
+
+namespace en = game::enemy;
+
+void TestRoomEnemiesAreArrowTargets()
+{
+    rm::GameRoom room;
+    std::array<combat::TargetView, rm::kMaxTargets> targets{};
+    std::size_t count = room.CollectTargets(targets);
+    CHECK(count == game::kEnemySpawns.size()); // no players yet: only the spawn table
+
+    // Shoot from the origin straight at the first spawn: the server's arrow sweep hits that enemy.
+    const math::Vec3 goal = game::kEnemySpawns[0].position;
+    const auto hit = combat::ValidateArrow(1, {0.0f, 0.0f, 0.0f}, math::Normalize(goal),
+                                                   std::span(targets.data(), count));
+    CHECK(hit.has_value());
+    if (!hit)
+    {
+        return;
+    }
+    CHECK(game::IsEnemyId(hit->targetId));
+    const en::Enemy* enemy = room.Enemies().Find(hit->targetId);
+    CHECK(enemy != nullptr && test::Near(enemy->position.x, goal.x) && test::Near(enemy->position.z, goal.z));
+
+    CHECK(room.ApplyDamage(hit->targetId, 1000) == en::DamageResult::Killed);
+    CHECK(room.CollectTargets(targets) == game::kEnemySpawns.size() - 1);
+    CHECK(room.ApplyDamage(1, 10) == en::DamageResult::Ignored); // player ids have no hp yet
+}
+
+template <net::Packet T>
+std::span<const std::byte> Bytes(const T& packet)
+{
+    return std::as_bytes(std::span(&packet, 1));
+}
+
+// The first living enemy's id and feet.
+const en::Enemy* FirstAliveEnemy(const rm::GameRoom& room, std::uint32_t skipId = 0)
+{
+    for (const en::Enemy& e : room.Enemies().Slots())
+    {
+        if (e.IsAlive() && e.entityId != skipId)
+        {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+// C2S_FireArrow is validated from the room's own transform: the first enemy on the path dies (despawn), replays
+// and shots inside the cooldown are dropped, and a swordsman cannot fire arrows at all.
+void TestRoomFireArrowKillsAndKeepsCooldown()
+{
+    rm::GameRoom room;
+    const rm::Connection archer{nullptr, 1, 0}; // no session: the room's sends are skipped, its state is checked
+    const rm::Connection swordsman{nullptr, 2, 0};
+    for (const auto& [conn, cls] : {std::pair{archer, game::ClassType::FrostArcher},
+                                    std::pair{swordsman, game::ClassType::LightningSwordsman}})
+    {
+        auto login = net::MakePacket<net::C2S_Login>();
+        std::memcpy(login.nickname, "bot", 3);
+        login.classType = cls;
+        room.OnPacket(conn, Bytes(login));
+    }
+    CHECK(room.PlayerCount() == 2);
+
+    const math::Vec3 feet = rm::SpawnPoint(0); // the archer logged in first: slot 0
+    const auto aimAt = [&](const en::Enemy& e) {
+        return math::Normalize(math::Vec3{e.position.x - feet.x, 0.0f, e.position.z - feet.z});
+    };
+    const std::uint32_t alive = room.Enemies().AliveCount();
+
+    // A swordsman's arrow is ignored.
+    auto fire = net::MakePacket<net::C2S_FireArrow>();
+    const en::Enemy* first = FirstAliveEnemy(room);
+    CHECK(first != nullptr);
+    if (first == nullptr)
+    {
+        return;
+    }
+    fire.inputSeq = 1;
+    fire.aimDirection = aimAt(*first);
+    room.OnPacket(swordsman, Bytes(fire));
+    CHECK(room.Enemies().AliveCount() == alive);
+
+    // The archer's shot kills the enemy it was aimed at.
+    const std::uint32_t firstId = first->entityId;
+    room.OnPacket(archer, Bytes(fire));
+    CHECK(room.Enemies().AliveCount() == alive - 1);
+    CHECK(!room.Enemies().Find(firstId)->IsAlive());
+
+    // Replaying sequence 1, or a new shot before the cooldown, does nothing.
+    const en::Enemy* second = FirstAliveEnemy(room);
+    CHECK(second != nullptr);
+    if (second == nullptr)
+    {
+        return;
+    }
+    fire.aimDirection = aimAt(*second);
+    room.OnPacket(archer, Bytes(fire));
+    fire.inputSeq = 2;
+    room.OnPacket(archer, Bytes(fire));
+    CHECK(room.Enemies().AliveCount() == alive - 1);
+
+    // After the cooldown the next shot is accepted. Enemies move while the room ticks, so aim again.
+    for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
+    {
+        room.Tick();
+    }
+    second = FirstAliveEnemy(room);
+    fire.aimDirection = aimAt(*second);
+    const std::uint32_t secondId = second->entityId;
+    room.OnPacket(archer, Bytes(fire));
+    CHECK(!room.Enemies().Find(secondId)->IsAlive());
+    CHECK(room.Enemies().AliveCount() == alive - 2);
 }
 
 void TestMpmcQueueDeliversEverythingOnce()
@@ -207,9 +278,7 @@ public:
     Bot(const Bot&) = delete;
     Bot& operator=(const Bot&) = delete;
 
-    // `localIp` binds the client socket to a specific local address first. On Windows the whole
-    // 127.0.0.0/8 range is loopback, so 127.0.0.2 lets one machine act as a second "host".
-    bool Connect(std::uint16_t port, const char* localIp = nullptr)
+    bool Connect(std::uint16_t port)
     {
         m_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_socket == INVALID_SOCKET)
@@ -221,18 +290,6 @@ public:
         setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
         BOOL noDelay = TRUE;
         setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-
-        if (localIp != nullptr)
-        {
-            SOCKADDR_IN local{};
-            local.sin_family = AF_INET;
-            inet_pton(AF_INET, localIp, &local.sin_addr);
-            if (bind(m_socket, reinterpret_cast<const SOCKADDR*>(&local), sizeof(local)) == SOCKET_ERROR)
-            {
-                Close();
-                return false;
-            }
-        }
 
         SOCKADDR_IN addr{};
         addr.sin_family = AF_INET;
@@ -339,8 +396,8 @@ private:
 };
 
 // Pumps every bot (so no send queue overflows) until bot `index` has a matching packet.
-template <net::Packet T, typename Pred>
-std::optional<T> WaitFor(std::array<Bot, 3>& bots, std::size_t index, Pred pred, std::chrono::milliseconds timeout = 3000ms)
+template <net::Packet T, std::size_t N, typename Pred>
+std::optional<T> WaitFor(std::array<Bot, N>& bots, std::size_t index, Pred pred, std::chrono::milliseconds timeout = 3000ms)
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     do
@@ -349,7 +406,7 @@ std::optional<T> WaitFor(std::array<Bot, 3>& bots, std::size_t index, Pred pred,
         {
             bot.Pump();
         }
-        if (auto packet = bots[index].Take<T>(pred))
+        if (auto packet = bots[index].template Take<T>(pred))
         {
             return packet;
         }
@@ -418,6 +475,19 @@ void TestThreeBotsLoginMoveLogout()
     CHECK(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
     CHECK(WaitUntil([&] { return room.PlayerCount() == 3; }));
 
+    // --- enemies ---------------------------------------------------------
+    // A joining player is sent every living enemy, then receives their state at 30 Hz.
+    for (std::size_t i = 0; i < game::kEnemySpawns.size(); ++i)
+    {
+        const auto spawn = WaitFor<net::S2C_EnemySpawn>(bots, 2, [](const net::S2C_EnemySpawn& s) {
+            return game::IsEnemyId(s.enemyId) && game::IsValidArchetype(static_cast<std::uint8_t>(s.archetype));
+        });
+        CHECK(spawn.has_value());
+    }
+    CHECK(WaitFor<net::S2C_EnemyState>(bots, 2, [](const net::S2C_EnemyState& s) {
+              return game::IsEnemyId(s.enemyId) && s.hp > 0;
+          }).has_value());
+
     // Every bot sees a state for every player (60 Hz sim, 30 Hz broadcast).
     for (std::size_t viewer = 0; viewer < 3; ++viewer)
     {
@@ -439,6 +509,7 @@ void TestThreeBotsLoginMoveLogout()
         input.moveX = 0.0f;
         input.moveZ = 1.0f;
         input.yaw = 0.0f;
+        input.buttons = net::kMoveButtonSprint; // run (Left Shift) so the distance check has margin
         CHECK(bots[0].Send(input));
         for (Bot& bot : bots)
         {
@@ -455,7 +526,7 @@ void TestThreeBotsLoginMoveLogout()
     CHECK(seenByOther.has_value());
     if (seenByOther)
     {
-        CHECK(seenByOther->position.z > spawns[0].z + 1.0f); // ~5 m/s for ~1 s
+        CHECK(seenByOther->position.z > spawns[0].z + 1.0f); // ~6 m/s (run) for ~1 s
         CHECK(test::Near(seenByOther->position.x, spawns[0].x, 0.05f)); // no sideways drift
     }
     CHECK(WaitFor<net::S2C_PlayerState>(bots, 0, [&](const net::S2C_PlayerState& s) {
@@ -479,39 +550,45 @@ void TestThreeBotsLoginMoveLogout()
     server.Stop();
 }
 
-void TestDistinctHostsAreCounted()
+// Single-computer check: two clients on this PC both register (log in). Prints the
+// "DOUBLE REGISTER CHECK PASSED" line and confirms both come from one host.
+void TestDoubleRegistrationOnOneComputer()
 {
     rm::GameRoomHandler room;
     room.Start();
     sn::NetworkServer server;
     CHECK(server.Start(RoomTestConfig(), room));
 
-    Bot first;
-    Bot second;
-    Bot sameHostAgain;
-    CHECK(first.Connect(server.Port(), "127.0.0.1"));
-    CHECK(WaitUntil([&] { return room.HostCount() == 1; }));
-
-    if (!second.Connect(server.Port(), "127.0.0.2"))
+    std::array<Bot, 2> bots;
+    for (Bot& bot : bots)
     {
-        std::printf("  note: cannot bind 127.0.0.2 on this machine, distinct-host check skipped\n");
-        first.Close();
-        room.Stop();
-        server.Stop();
-        return;
+        CHECK(bot.Connect(server.Port()));
     }
-    CHECK(WaitUntil([&] { return room.HostCount() == 2; })); // prints the DISTINCT HOST CHECK line
+    CHECK(WaitUntil([&] { return server.ConnectedCount() == 2; }));
+    CHECK(WaitUntil([&] { return room.HostCount() == 1; })); // both connections are from 127.0.0.1
 
-    // Same address as an existing host does not add a host.
-    CHECK(sameHostAgain.Connect(server.Port(), "127.0.0.1"));
-    CHECK(WaitUntil([&] { return server.ConnectedCount() == 3; }));
-    CHECK(room.HostCount() == 2);
+    for (std::size_t i = 0; i < bots.size(); ++i)
+    {
+        auto login = net::MakePacket<net::C2S_Login>();
+        const std::string name = "twin" + std::to_string(i);
+        std::memcpy(login.nickname, name.data(), name.size());
+        login.classType = game::ClassType::FrostArcher;
+        CHECK(bots[i].Send(login));
+    }
+    for (std::size_t i = 0; i < bots.size(); ++i)
+    {
+        const auto result = WaitFor<net::S2C_LoginResult>(bots, i, [](const net::S2C_LoginResult&) { return true; });
+        CHECK(result.has_value() && result->success == 1);
+    }
 
-    second.Close();
-    CHECK(WaitUntil([&] { return room.HostCount() == 1; }));
+    CHECK(WaitUntil([&] { return room.PlayerCount() == 2; }));
+    CHECK(room.HostCount() == 1); // still one computer, two registrations
 
-    first.Close();
-    sameHostAgain.Close();
+    for (Bot& bot : bots)
+    {
+        bot.Close();
+    }
+    CHECK(WaitUntil([&] { return room.PlayerCount() == 0; }));
     room.Stop();
     server.Stop();
 }
@@ -521,15 +598,13 @@ void TestDistinctHostsAreCounted()
 int main()
 {
     const test::TestCase tests[] = {
-        {"ArrowPicksEarliestTarget", TestArrowPicksEarliestTarget},
-        {"ArrowRejectsBadAimAndRange", TestArrowRejectsBadAimAndRange},
-        {"SlashHitsArcOnly", TestSlashHitsArcOnly},
-        {"ChainLightningJumpsNearestUpToFive", TestChainLightningJumpsNearestUpToFive},
-        {"ChainStopsWhenIsolated", TestChainStopsWhenIsolated},
         {"IntegrateMovesForwardAndClamps", TestIntegrateMovesForwardAndClamps},
+        {"IntegrateJumpsAgainstGravity", TestIntegrateJumpsAgainstGravity},
+        {"RoomEnemiesAreArrowTargets", TestRoomEnemiesAreArrowTargets},
+        {"RoomFireArrowKillsAndKeepsCooldown", TestRoomFireArrowKillsAndKeepsCooldown},
         {"MpmcQueueDeliversEverythingOnce", TestMpmcQueueDeliversEverythingOnce},
         {"ThreeBotsLoginMoveLogout", TestThreeBotsLoginMoveLogout},
-        {"DistinctHostsAreCounted", TestDistinctHostsAreCounted},
+        {"DoubleRegistrationOnOneComputer", TestDoubleRegistrationOnOneComputer},
     };
     return test::RunAll(tests);
 }

@@ -14,8 +14,20 @@ set(COMMON_SOURCES
     include/Common/Collision/Shapes.h
     include/Common/Collision/Intersect.h
     src/Collision/Intersect.cpp
+    # Combat (hit validation: server authority + offline client)
+    include/Common/Combat/HitValidator.h
+    src/Combat/HitValidator.cpp
     # Game
     include/Common/Game/CombatClass.h
+    include/Common/Game/EnemyArchetype.h
+    include/Common/Game/Enemy.h
+    include/Common/Game/EnemyFsm.h
+    src/Game/EnemyFsm.cpp
+    include/Common/Game/EnemyPool.h
+    src/Game/EnemyPool.cpp
+    include/Common/Game/Movement.h
+    include/Common/Game/Projectile.h
+    src/Game/Projectile.cpp
     include/Common/Game/SimConfig.h)
 
 add_library(Common STATIC ${COMMON_SOURCES})

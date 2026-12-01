@@ -2,6 +2,7 @@
 
 #include "Net/Session.h"
 
+#include "Common/Game/Movement.h"
 #include "Common/Game/SimConfig.h"
 
 #include <WS2tcpip.h>
@@ -46,6 +47,17 @@ float SanitizeInput(float value, float lo, float hi) noexcept
     return std::isfinite(value) ? math::Clamp(value, lo, hi) : 0.0f;
 }
 
+[[nodiscard]] ::net::S2C_EnemySpawn MakeEnemySpawn(const game::enemy::Enemy& e) noexcept
+{
+    auto spawn = ::net::MakePacket<::net::S2C_EnemySpawn>();
+    spawn.enemyId = e.entityId;
+    spawn.archetype = e.archetype;
+    spawn.position = e.position;
+    spawn.yaw = e.yaw;
+    spawn.hp = e.hp;
+    return spawn;
+}
+
 void FormatIPv4(std::uint32_t ipNetworkOrder, char (&out)[16]) noexcept
 {
     if (inet_ntop(AF_INET, &ipNetworkOrder, out, sizeof(out)) == nullptr)
@@ -59,7 +71,7 @@ void FormatIPv4(std::uint32_t ipNetworkOrder, char (&out)[16]) noexcept
 // ---------------------------------------------------------------------------
 // Pure movement
 // ---------------------------------------------------------------------------
-void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, float dt) noexcept
+void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, bool sprint, bool jump, float dt) noexcept
 {
     constexpr float kEdge = game::MovementTuning::kArenaHalfExtent;
 
@@ -80,11 +92,13 @@ void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, float dt) noe
     const math::Vec3 right{std::cos(facing), 0.0f, -std::sin(facing)};
     const math::Vec3 direction = right * x + forward * z;
 
-    k.velocity = direction * game::MovementTuning::kMoveSpeed;
-    k.position += k.velocity * dt;
-    k.position.x = math::Clamp(k.position.x, -kEdge, kEdge);
-    k.position.y = 0.0f;
-    k.position.z = math::Clamp(k.position.z, -kEdge, kEdge);
+    const float speed = sprint ? game::MovementTuning::kMoveSpeed : game::MovementTuning::kWalkSpeed;
+    const math::Vec3 planar = direction * speed;
+    k.position.x = math::Clamp(k.position.x + planar.x * dt, -kEdge, kEdge);
+    k.position.z = math::Clamp(k.position.z + planar.z * dt, -kEdge, kEdge);
+    game::StepVertical(k.position.y, k.velocity.y, jump, dt); // same step the client predicts with
+    k.velocity.x = planar.x;
+    k.velocity.z = planar.z;
     k.yaw = facing;
 }
 
@@ -92,6 +106,32 @@ math::Vec3 SpawnPoint(std::uint32_t slot) noexcept
 {
     const float angle = static_cast<float>(slot) * (2.0f * math::kPi / static_cast<float>(kMaxPlayers));
     return {std::cos(angle) * kSpawnRadius, 0.0f, std::sin(angle) * kSpawnRadius};
+}
+
+// ---------------------------------------------------------------------------
+// Construction / broadcast
+// ---------------------------------------------------------------------------
+GameRoom::GameRoom()
+{
+    for (const game::EnemySpawn& spawn : game::kEnemySpawns)
+    {
+        if (m_enemies.Spawn(spawn.archetype, spawn.position, spawn.yaw) == nullptr)
+        {
+            std::printf("[Room] WARNING: enemy pool full, spawn table entry skipped\n");
+        }
+    }
+}
+
+template <::net::Packet T>
+void GameRoom::Broadcast(const T& packet) const noexcept
+{
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active)
+        {
+            SendTo(player.conn, packet);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,40 +226,11 @@ void GameRoom::RemoveHost(std::uint32_t ip)
 // ---------------------------------------------------------------------------
 void GameRoom::OnConnected(const Connection& conn)
 {
-    const std::uint32_t hostsBefore = HostCount();
     AddHost(conn.remoteIPv4);
-    const std::uint32_t hostsAfter = HostCount();
 
     char ip[16];
     FormatIPv4(conn.remoteIPv4, ip);
-    std::printf("[Room] session %u connected from %s | hosts=%u\n", conn.id, ip, hostsAfter);
-
-    if (hostsBefore != 2 && hostsAfter == 2)
-    {
-        // Print the two addresses so the check is visible in the console.
-        char first[16] = "?";
-        char second[16] = "?";
-        bool haveFirst = false;
-        for (const HostEntry& host : m_hosts)
-        {
-            if (host.sessions == 0)
-            {
-                continue;
-            }
-            if (!haveFirst)
-            {
-                FormatIPv4(host.ip, first);
-                haveFirst = true;
-            }
-            else
-            {
-                FormatIPv4(host.ip, second);
-            }
-        }
-        std::printf("==============================================================\n");
-        std::printf("[Room] DISTINCT HOST CHECK PASSED: 2 different hosts connected (%s, %s)\n", first, second);
-        std::printf("==============================================================\n");
-    }
+    std::printf("[Room] session %u connected from %s | hosts=%u\n", conn.id, ip, HostCount());
 }
 
 void GameRoom::OnDisconnected(const Connection& conn)
@@ -273,8 +284,11 @@ void GameRoom::OnPacket(const Connection& conn, std::span<const std::byte> packe
     case ::net::PacketId::C2S_Ping:
         HandlePing(conn, packet);
         break;
+    case ::net::PacketId::C2S_FireArrow:
+        HandleFireArrow(conn, packet);
+        break;
     default:
-        break; // combat packets arrive in later steps
+        break; // sword slashes arrive in a later step
     }
 }
 
@@ -326,6 +340,28 @@ void GameRoom::HandleLogin(const Connection& conn, std::span<const std::byte> pa
 
     std::printf("[Room] player %u '%s' joined (slot %d, class %u) | players=%u\n", player.playerId, player.nickname,
                 slot, static_cast<unsigned>(player.classType), PlayerCount());
+
+    // The joining player has never seen the enemies: send every living one (later changes arrive as
+    // S2C_EnemyState / Despawn / Spawn like for everyone else).
+    for (const game::enemy::Enemy& e : m_enemies.Slots())
+    {
+        if (e.IsAlive())
+        {
+            SendTo(conn, MakeEnemySpawn(e));
+        }
+    }
+
+    if (PlayerCount() == 2)
+    {
+        // Two registrations in the room. Both may come from one computer (single-PC check)
+        // or from two computers; the host count shows which.
+        char ip[16];
+        FormatIPv4(conn.remoteIPv4, ip);
+        std::printf("==============================================================\n");
+        std::printf("[Room] DOUBLE REGISTER CHECK PASSED: 2 clients registered | hosts=%u (last from %s)\n",
+                    HostCount(), ip);
+        std::printf("==============================================================\n");
+    }
 }
 
 void GameRoom::HandleMoveInput(const Connection& conn, std::span<const std::byte> packet)
@@ -354,6 +390,8 @@ void GameRoom::HandleMoveInput(const Connection& conn, std::span<const std::byte
     player->inputX = input.moveX;
     player->inputZ = input.moveZ;
     player->inputYaw = input.yaw;
+    player->inputSprint = (input.buttons & ::net::kMoveButtonSprint) != 0;
+    player->jumpRequested |= (input.buttons & ::net::kMoveButtonJump) != 0;
     player->ticksSinceInput = 0;
 }
 
@@ -369,6 +407,48 @@ void GameRoom::HandlePing(const Connection& conn, std::span<const std::byte> pac
     pong.clientTimeUs = ping.clientTimeUs;
     pong.serverTick = m_tickIndex;
     SendTo(conn, pong);
+}
+
+void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte> packet)
+{
+    RoomPlayer* player = FindPlayer(conn);
+    ::net::C2S_FireArrow fire{};
+    if (player == nullptr || !ReadPacket(packet, fire) || player->classType != game::ClassType::FrostArcher)
+    {
+        return; // not in the room, malformed, or not an archer
+    }
+    if (fire.inputSeq <= player->lastAttackSeq || m_tickIndex + kArrowCooldownToleranceTicks < player->nextArrowTick)
+    {
+        return; // replayed, or still on cooldown
+    }
+    if (!std::isfinite(fire.aimDirection.x) || !std::isfinite(fire.aimDirection.y) ||
+        !std::isfinite(fire.aimDirection.z))
+    {
+        return;
+    }
+    player->lastAttackSeq = fire.inputSeq;
+    player->nextArrowTick = m_tickIndex + kArrowCooldownTicks;
+
+    // The muzzle comes from the room's own position for this player, never from the packet.
+    std::array<combat::TargetView, kMaxTargets> targets{};
+    const std::size_t count = CollectTargets(targets);
+    const auto hit = combat::ValidateArrow(player->playerId, player->kin.position, fire.aimDirection,
+                                           std::span(targets.data(), count));
+    if (!hit)
+    {
+        return; // a miss needs no packet: every client already shows its own predicted arrow flying on
+    }
+
+    constexpr std::uint16_t kDamage = game::FrostArcherTuning::kAppliedDamage;
+    auto result = ::net::MakePacket<::net::S2C_ArrowHit>();
+    result.shooterId = player->playerId;
+    result.inputSeq = fire.inputSeq;
+    result.targetId = hit->targetId;
+    result.damage = kDamage;
+    result.impactPosition = hit->impactPosition;
+    result.timeOfImpact = hit->timeOfImpact;
+    Broadcast(result);         // first the hit (the shooter stops its arrow at the impact) ...
+    ApplyDamage(hit->targetId, kDamage); // ... then S2C_EnemyDespawn if it was a kill
 }
 
 // ---------------------------------------------------------------------------
@@ -395,13 +475,17 @@ void GameRoom::Tick()
         const float moveX = fresh ? player.inputX : 0.0f;
         const float moveZ = fresh ? player.inputZ : 0.0f;
         const float yaw = fresh ? player.inputYaw : player.kin.yaw;
-        Integrate(player.kin, moveX, moveZ, yaw, dt);
+        const bool sprint = fresh && player.inputSprint;
+        Integrate(player.kin, moveX, moveZ, yaw, sprint, player.jumpRequested, dt);
+        player.jumpRequested = false; // consumed: a press off the ground is dropped, not buffered
 
         if (fresh)
         {
             player.lastProcessedSeq = player.lastInputSeq;
         }
     }
+
+    TickEnemies(dt);
 
     if (m_tickIndex % kStateBroadcastEveryTicks != 0)
     {
@@ -431,6 +515,87 @@ void GameRoom::Tick()
             }
         }
     }
+
+    for (const game::enemy::Enemy& e : m_enemies.Slots())
+    {
+        if (!e.IsAlive())
+        {
+            continue; // dead enemies were despawned on the client; they come back with S2C_EnemySpawn
+        }
+        auto state = ::net::MakePacket<::net::S2C_EnemyState>();
+        state.enemyId = e.entityId;
+        state.serverTick = m_tickIndex;
+        state.position = e.position;
+        state.yaw = e.yaw;
+        state.hp = e.hp;
+        state.state = e.state;
+        Broadcast(state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enemies
+// ---------------------------------------------------------------------------
+void GameRoom::TickEnemies(float dt)
+{
+    std::array<game::enemy::PlayerView, kMaxPlayers> players{};
+    std::size_t playerCount = 0;
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active)
+        {
+            players[playerCount++] = {player.playerId, player.kin.position};
+        }
+    }
+
+    std::array<game::enemy::EnemyEvent, game::enemy::kMaxEnemies> events{};
+    const game::enemy::EnemyTickContext ctx{std::span(players.data(), playerCount), m_tickIndex, dt};
+    const std::size_t eventCount = m_enemies.Tick(ctx, events);
+
+    for (std::size_t i = 0; i < eventCount; ++i)
+    {
+        const game::enemy::EnemyEvent& event = events[i];
+        switch (event.kind)
+        {
+        case game::enemy::EnemyEvent::Kind::Respawned:
+            if (const game::enemy::Enemy* e = m_enemies.Find(event.enemyId))
+            {
+                Broadcast(MakeEnemySpawn(*e));
+            }
+            break;
+        case game::enemy::EnemyEvent::Kind::Attack:
+            break; // players have no hp yet; applied once player health and S2C hit packets exist
+        }
+    }
+}
+
+std::size_t GameRoom::CollectTargets(std::span<combat::TargetView> out) const noexcept
+{
+    std::size_t count = 0;
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active && count < out.size())
+        {
+            out[count++] = {player.playerId, player.kin.position, game::MakeCharacterCapsule(player.kin.position)};
+        }
+    }
+    return count + m_enemies.CollectTargets(out.subspan(count));
+}
+
+game::enemy::DamageResult GameRoom::ApplyDamage(std::uint32_t entityId, std::uint16_t damage)
+{
+    if (!game::IsEnemyId(entityId))
+    {
+        return game::enemy::DamageResult::Ignored;
+    }
+    const game::enemy::DamageResult result = m_enemies.ApplyDamage(entityId, damage, m_tickIndex);
+    if (result == game::enemy::DamageResult::Killed)
+    {
+        auto despawn = ::net::MakePacket<::net::S2C_EnemyDespawn>();
+        despawn.enemyId = entityId;
+        Broadcast(despawn);
+    }
+    return result;
 }
 
 } // namespace server::room

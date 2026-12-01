@@ -4,9 +4,13 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace client::renderer
@@ -43,13 +47,15 @@ namespace
 static_assert(sizeof(Vertex) == sizeof(soulgem::SgmVertex));
 static_assert(offsetof(Vertex, position) == offsetof(soulgem::SgmVertex, position));
 static_assert(offsetof(Vertex, normal) == offsetof(soulgem::SgmVertex, normal));
+static_assert(offsetof(Vertex, joints) == offsetof(soulgem::SgmVertex, joints));
+static_assert(offsetof(Vertex, weights) == offsetof(soulgem::SgmVertex, weights));
 
 bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& shaderDirectory,
-                               const std::filesystem::path& assetDirectory)
+                               const SceneModels& models)
 {
     ID3D12Device* d3d = device.Device();
     if (!CreateRootSignature(d3d) || !CreatePipeline(d3d, shaderDirectory / L"Basic.hlsl") ||
-        !CreateFrameConstants(d3d))
+        !CreateFrameConstants(d3d) || !CreatePalettes(d3d) || !CreateBeamBuffer(d3d))
     {
         return false;
     }
@@ -61,12 +67,103 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
     }
 
     // A missing or invalid cooked asset is not fatal: the scene still runs with the primitive stand-in.
-    if (!LoadCookedMesh(device, assetDirectory / L"Player.sgm", MeshId::Player))
+    const std::pair<MeshId, const std::filesystem::path*> cooked[] = {
+        {MeshId::Player, &models.player}, {MeshId::Bow, &models.bow}, {MeshId::Arrow, &models.arrow}};
+    for (const auto& [id, path] : cooked)
     {
-        OutputDebugStringW(L"[Assets] Player.sgm unavailable, using the cube\n");
-        m_meshes[static_cast<std::size_t>(MeshId::Player)] = m_meshes[static_cast<std::size_t>(MeshId::Cube)];
+        const auto slot = static_cast<std::size_t>(id);
+        m_loaded[slot] = !path->empty() && LoadCookedMesh(device, *path, id);
+        if (!m_loaded[slot])
+        {
+            const std::wstring message = L"[Assets] " + path->wstring() + L" unavailable, using the cube\n";
+            OutputDebugStringW(message.c_str());
+            m_meshes[slot] = m_meshes[static_cast<std::size_t>(MeshId::Cube)];
+        }
     }
     return true;
+}
+
+bool SceneRenderer::CreateBeamBuffer(ID3D12Device* device)
+{
+    const D3D12_HEAP_PROPERTIES heap = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+    const D3D12_RESOURCE_DESC desc = BufferDesc(kBeamRegionBytes * GpuDevice::kFrameCount);
+    if (!RENDERER_CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&m_beamRing))))
+    {
+        return false;
+    }
+    const D3D12_RANGE noRead{0, 0};
+    return RENDERER_CHECK(m_beamRing->Map(0, &noRead, reinterpret_cast<void**>(&m_beamRingMapped)));
+}
+
+void SceneRenderer::DrawBeams(ID3D12GraphicsCommandList* list, UINT frameIndex, std::span<const Beam> beams)
+{
+    const std::size_t count = std::min(beams.size(), kMaxBeams);
+    if (count == 0)
+    {
+        return;
+    }
+
+    // Square prism around a -> b: four side faces with flat outward normals, no caps (too thin to see them).
+    // Written straight into this frame's write-combined region, never read back.
+    const UINT64 regionOffset = static_cast<UINT64>(frameIndex) * kBeamRegionBytes;
+    auto* out = reinterpret_cast<Vertex*>(m_beamRingMapped + regionOffset);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const Beam& beam = beams[i];
+        const XMVECTOR a = XMLoadFloat3(&beam.a);
+        const XMVECTOR b = XMLoadFloat3(&beam.b);
+        XMVECTOR axis = XMVectorSubtract(b, a);
+        axis = XMVectorGetX(XMVector3LengthSq(axis)) > 1e-12f ? XMVector3Normalize(axis)
+                                                               : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        const XMVECTOR helper = std::fabs(XMVectorGetY(axis)) < 0.9f ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                                                                      : XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+        const XMVECTOR u = XMVectorScale(XMVector3Normalize(XMVector3Cross(helper, axis)), beam.radius);
+        const XMVECTOR v = XMVectorScale(XMVector3Normalize(XMVector3Cross(axis, u)), beam.radius);
+        const XMVECTOR sides[4] = {u, v, XMVectorNegate(u), XMVectorNegate(v)};
+
+        Vertex* face = out + i * kBeamVertices;
+        for (int s = 0; s < 4; ++s)
+        {
+            const XMVECTOR e0 = sides[s];
+            const XMVECTOR e1 = sides[(s + 1) % 4];
+            const XMVECTOR normal = XMVector3Normalize(XMVectorAdd(e0, e1));
+            XMVECTOR quad[4] = {XMVectorAdd(a, e0), XMVectorAdd(a, e1), XMVectorAdd(b, e1), XMVectorAdd(b, e0)};
+            // Front faces are clockwise seen from outside: cross(p1 - p0, p2 - p0) must point along the normal.
+            const XMVECTOR facing =
+                XMVector3Cross(XMVectorSubtract(quad[1], quad[0]), XMVectorSubtract(quad[2], quad[0]));
+            if (XMVectorGetX(XMVector3Dot(facing, normal)) < 0.0f)
+            {
+                std::swap(quad[1], quad[3]);
+            }
+            constexpr int kOrder[6] = {0, 1, 2, 0, 2, 3};
+            for (int k = 0; k < 6; ++k)
+            {
+                Vertex vertex{};
+                XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(vertex.position), quad[kOrder[k]]);
+                XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(vertex.normal), normal);
+                vertex.weights[0] = 255; // rigid: palette bone 0 (identity)
+                face[s * 6 + k] = vertex;
+            }
+        }
+    }
+
+    D3D12_VERTEX_BUFFER_VIEW view{};
+    view.BufferLocation = m_beamRing->GetGPUVirtualAddress() + regionOffset;
+    view.SizeInBytes = static_cast<UINT>(count * kBeamVertices * sizeof(Vertex));
+    view.StrideInBytes = sizeof(Vertex);
+    list->IASetVertexBuffers(0, 1, &view);
+    list->SetGraphicsRootConstantBufferView(2, m_identityPalette->GetGPUVirtualAddress());
+
+    ObjectConstants constants{};
+    XMStoreFloat4x4(&constants.world, XMMatrixIdentity()); // vertices are already in world space
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        constants.color = beams[i].color;
+        list->SetGraphicsRoot32BitConstants(1, kObjectConstantDwords, &constants, 0);
+        list->DrawInstanced(kBeamVertices, 1, static_cast<UINT>(i * kBeamVertices), 0);
+    }
 }
 
 bool SceneRenderer::LoadCookedMesh(GpuDevice& device, const std::filesystem::path& path, MeshId id)
@@ -102,9 +199,45 @@ bool SceneRenderer::LoadCookedMesh(GpuDevice& device, const std::filesystem::pat
     return UploadMesh(device, source, m_meshes[static_cast<std::size_t>(id)]);
 }
 
+bool SceneRenderer::CreatePalettes(ID3D12Device* device)
+{
+    const D3D12_HEAP_PROPERTIES heap = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+    const D3D12_RANGE noRead{0, 0};
+
+    // Identity palette for rigid draws. Every entry is identity, so any bone index resolves to "no skinning".
+    const D3D12_RESOURCE_DESC identityDesc = BufferDesc(kPaletteBytes);
+    if (!RENDERER_CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &identityDesc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&m_identityPalette))))
+    {
+        return false;
+    }
+    std::byte* identityMapped = nullptr;
+    if (!RENDERER_CHECK(m_identityPalette->Map(0, &noRead, reinterpret_cast<void**>(&identityMapped))))
+    {
+        return false;
+    }
+    XMFLOAT4X4 identity;
+    XMStoreFloat4x4(&identity, XMMatrixIdentity());
+    for (UINT64 offset = 0; offset < kPaletteBytes; offset += sizeof(identity))
+    {
+        std::memcpy(identityMapped + offset, &identity, sizeof(identity));
+    }
+
+    // Per-frame ring for skinned palettes, one region per frame in flight.
+    const D3D12_RESOURCE_DESC ringDesc = BufferDesc(kPaletteRegionBytes * GpuDevice::kFrameCount);
+    if (!RENDERER_CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &ringDesc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&m_paletteRing))))
+    {
+        return false;
+    }
+    return RENDERER_CHECK(m_paletteRing->Map(0, &noRead, reinterpret_cast<void**>(&m_paletteRingMapped)));
+}
+
 bool SceneRenderer::CreateRootSignature(ID3D12Device* device)
 {
-    D3D12_ROOT_PARAMETER params[2]{};
+    D3D12_ROOT_PARAMETER params[3]{};
 
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b0: FrameConstants
     params[0].Descriptor.ShaderRegister = 0;
@@ -114,6 +247,10 @@ bool SceneRenderer::CreateRootSignature(ID3D12Device* device)
     params[1].Constants.ShaderRegister = 1;
     params[1].Constants.Num32BitValues = kObjectConstantDwords;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b2: BonePalette (identity or a skinned pose)
+    params[2].Descriptor.ShaderRegister = 2;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 
     D3D12_ROOT_SIGNATURE_DESC desc{};
     desc.NumParameters = static_cast<UINT>(std::size(params));
@@ -148,6 +285,10 @@ bool SceneRenderer::CreatePipeline(ID3D12Device* device, const std::filesystem::
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position),
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal),
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, offsetof(Vertex, joints),
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(Vertex, weights),
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
     };
 
@@ -194,7 +335,7 @@ bool SceneRenderer::CreateFrameConstants(ID3D12Device* device)
 }
 
 void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, float aspectRatio, const Camera& camera,
-                           std::span<const DrawItem> items)
+                           std::span<const DrawItem> items, std::span<const Beam> beams)
 {
     const XMVECTOR eye = XMLoadFloat3(&camera.position);
     const XMVECTOR target = XMLoadFloat3(&camera.target);
@@ -218,6 +359,10 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
     list->SetGraphicsRootConstantBufferView(
         0, m_frameConstants->GetGPUVirtualAddress() + slotOffset);
 
+    // Skinned palettes are bump-allocated from this frame's region of the ring; the region is reused every frame.
+    const UINT64 paletteRegion = static_cast<UINT64>(frameIndex) * kPaletteRegionBytes;
+    UINT64 paletteUsed = 0;
+
     MeshId bound = MeshId::Count;
     for (const DrawItem& item : items)
     {
@@ -228,6 +373,23 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
             list->IASetIndexBuffer(&mesh.ibv);
             bound = item.mesh;
         }
+
+        D3D12_GPU_VIRTUAL_ADDRESS paletteAddress = m_identityPalette->GetGPUVirtualAddress();
+        if (!item.bones.empty())
+        {
+            if (paletteUsed + kPaletteBytes > kPaletteRegionBytes)
+            {
+                OutputDebugStringA("[Renderer] too many skinned draws this frame; the extra draw is skipped\n");
+                continue;
+            }
+            const std::size_t count = std::min<std::size_t>(item.bones.size(), soulgem::kSgmMaxBones);
+            std::memcpy(m_paletteRingMapped + paletteRegion + paletteUsed, item.bones.data(),
+                        count * sizeof(XMFLOAT4X4));
+            paletteAddress = m_paletteRing->GetGPUVirtualAddress() + paletteRegion + paletteUsed;
+            paletteUsed += kPaletteBytes;
+        }
+        list->SetGraphicsRootConstantBufferView(2, paletteAddress);
+
         for (const Submesh& submesh : mesh.submeshes)
         {
             // Material color tinted by the per-item color (white = authored color unchanged).
@@ -240,6 +402,8 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
             list->DrawIndexedInstanced(submesh.indexCount, 1, submesh.indexStart, 0, 0);
         }
     }
+
+    DrawBeams(list, frameIndex, beams);
 }
 
 } // namespace client::renderer

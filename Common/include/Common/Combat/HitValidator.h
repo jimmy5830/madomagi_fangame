@@ -1,7 +1,8 @@
 #pragma once
 
-// Authoritative, class-specific hit registration. The server never trusts client hit claims:
-// it rebuilds each attack volume from its own transform and tests it against entity capsules.
+// Class-specific hit registration. The server never trusts client hit claims: it rebuilds each attack volume
+// from its own transform and tests it against entity capsules. Shared with the Client so the offline stand-in
+// (LocalEnemyWorld) and the server decide hits with the SAME code (docs/archer.md, decision 5).
 // All functions write into caller-provided spans -> zero heap allocation per attack.
 
 #include "Common/Collision/Shapes.h"
@@ -12,7 +13,7 @@
 #include <optional>
 #include <span>
 
-namespace server::combat
+namespace combat
 {
 
 struct TargetView
@@ -48,4 +49,4 @@ struct ArrowHit
                                                 std::span<const TargetView> targets,
                                                 std::span<std::uint32_t> outChainIds) noexcept;
 
-} // namespace server::combat
+} // namespace combat
