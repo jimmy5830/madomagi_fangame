@@ -18,31 +18,6 @@ namespace client::renderer
 
 using namespace DirectX;
 
-namespace
-{
-
-[[nodiscard]] bool CompileShader(const std::filesystem::path& path, const char* entry, const char* target,
-                                 ComPtr<ID3DBlob>& out)
-{
-    UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
-#if defined(_DEBUG)
-    flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION; // readable in PIX / RenderDoc
-#else
-    flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-
-    ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
-                                          flags, 0, &out, &errors);
-    if (errors)
-    {
-        OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
-    }
-    return RENDERER_CHECK(hr);
-}
-
-} // namespace
-
 // The cooked vertex layout is uploaded as-is, so it must be byte-identical to the renderer's.
 static_assert(sizeof(Vertex) == sizeof(soulgem::SgmVertex));
 static_assert(offsetof(Vertex, position) == offsetof(soulgem::SgmVertex, position));
@@ -61,14 +36,21 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
     }
 
     if (!UploadMesh(device, GenerateCube(), m_meshes[static_cast<std::size_t>(MeshId::Cube)]) ||
-        !UploadMesh(device, GenerateSphere(48, 24), m_meshes[static_cast<std::size_t>(MeshId::Sphere)]))
+        !UploadMesh(device, GenerateSphere(48, 24), m_meshes[static_cast<std::size_t>(MeshId::Sphere)]) ||
+        !UploadMesh(device, GenerateGrid(models.grid), m_meshes[static_cast<std::size_t>(MeshId::Grid)]))
     {
         return false;
     }
 
     // A missing or invalid cooked asset is not fatal: the scene still runs with the primitive stand-in.
     const std::pair<MeshId, const std::filesystem::path*> cooked[] = {
-        {MeshId::Player, &models.player}, {MeshId::Bow, &models.bow}, {MeshId::Arrow, &models.arrow}};
+        {MeshId::Player, &models.player},
+        {MeshId::Player2, &models.player2},
+        {MeshId::Bow, &models.bow},
+        {MeshId::Sabre, &models.sabre},
+        {MeshId::Arrow, &models.arrow},
+        {MeshId::WalpurgisBody, &models.walpurgisBody},
+        {MeshId::WalpurgisGear, &models.walpurgisGear}};
     for (const auto& [id, path] : cooked)
     {
         const auto slot = static_cast<std::size_t>(id);
@@ -78,6 +60,41 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
             const std::wstring message = L"[Assets] " + path->wstring() + L" unavailable, using the cube\n";
             OutputDebugStringW(message.c_str());
             m_meshes[slot] = m_meshes[static_cast<std::size_t>(MeshId::Cube)];
+        }
+    }
+
+    // Maps and effects have no stand-in: a cube the size of a level (or a cube bursting out of every hit) means
+    // nothing. Callers check HasModel. Everything is loaded up front, so switching maps at run time never touches
+    // GPU resources mid-frame.
+    const std::pair<MeshId, const std::filesystem::path*> maps[] = {
+        {MeshId::MapTest, &models.mapTest},
+        {MeshId::MapDungeonTest2, &models.mapDungeonTest2},
+        {MeshId::HitSparkBurst, &models.hitSparkBurst},
+        {MeshId::HitSparkCore, &models.hitSparkCore},
+        {MeshId::HitSparkRing, &models.hitSparkRing},
+        {MeshId::WalpLaserBeam, &models.walpLaserBeam},
+        {MeshId::WalpLaserCharge, &models.walpLaserCharge},
+        {MeshId::WalpLaserMarker, &models.walpLaserMarker},
+        {MeshId::WalpLaserImpact, &models.walpLaserImpact},
+        {MeshId::WalpLaserWeakPoint, &models.walpLaserWeakPoint},
+        {MeshId::Monster1, &models.monster1},
+        {MeshId::Monster2, &models.monster2},
+        {MeshId::EnemyBolt, &models.enemyBolt},
+        {MeshId::TorchStand, &models.torchStand},
+        {MeshId::TorchFlame, &models.torchFlame},
+        {MeshId::Upstair, &models.upstair},
+        {MeshId::UpstairGlow, &models.upstairGlow},
+        {MeshId::UpstairSeal, &models.upstairSeal},
+        {MeshId::PortalFrame, &models.portalFrame},
+        {MeshId::PortalVeil, &models.portalVeil}};
+    for (const auto& [id, path] : maps)
+    {
+        const auto slot = static_cast<std::size_t>(id);
+        m_loaded[slot] = !path->empty() && LoadCookedMesh(device, *path, id);
+        if (!m_loaded[slot] && !path->empty())
+        {
+            const std::wstring message = L"[Assets] " + path->wstring() + L" unavailable, not drawn\n";
+            OutputDebugStringW(message.c_str());
         }
     }
     return true;
@@ -161,6 +178,7 @@ void SceneRenderer::DrawBeams(ID3D12GraphicsCommandList* list, UINT frameIndex, 
     for (std::size_t i = 0; i < count; ++i)
     {
         constants.color = beams[i].color;
+        constants.emissive = beams[i].emissive;
         list->SetGraphicsRoot32BitConstants(1, kObjectConstantDwords, &constants, 0);
         list->DrawInstanced(kBeamVertices, 1, static_cast<UINT>(i * kBeamVertices), 0);
     }
@@ -183,10 +201,12 @@ bool SceneRenderer::LoadCookedMesh(GpuDevice& device, const std::filesystem::pat
     const soulgem::SgmView& view = file.view;
     std::vector<Submesh> submeshes;
     submeshes.reserve(view.submeshes.size());
-    for (const soulgem::SgmSubmesh& s : view.submeshes)
+    for (std::size_t i = 0; i < view.submeshes.size(); ++i)
     {
+        const soulgem::SgmSubmesh& s = view.submeshes[i];
         Submesh submesh{s.indexStart, s.indexCount};
         std::memcpy(submesh.color, s.baseColor, sizeof(submesh.color));
+        submesh.emissive = view.SubmeshEmissive(i);
         submeshes.push_back(submesh);
     }
 
@@ -225,7 +245,7 @@ bool SceneRenderer::CreatePalettes(ID3D12Device* device)
     }
 
     // Per-frame ring for skinned palettes, one region per frame in flight.
-    const D3D12_RESOURCE_DESC ringDesc = BufferDesc(kPaletteRegionBytes * GpuDevice::kFrameCount);
+    const D3D12_RESOURCE_DESC ringDesc = BufferDesc(kPaletteRegionBytes * GpuDevice::kFrameCount + kPaletteBytes);
     if (!RENDERER_CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &ringDesc,
                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                         IID_PPV_ARGS(&m_paletteRing))))
@@ -349,6 +369,9 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
     frame.ambient = 0.25f;
     frame.cameraPos = camera.position;
     frame.rimStrength = 0.15f;
+    frame.fogColor = m_atmosphere.fogColor;
+    frame.fogDensity = m_atmosphere.fogDensity;
+    frame.fogStart = m_atmosphere.fogStart;
     // Write-combined upload memory: one memcpy, never read back.
     const UINT64 slotOffset = static_cast<UINT64>(frameIndex) * kFrameConstantsStride;
     std::memcpy(m_frameConstantsMapped + slotOffset, &frame, sizeof(frame));
@@ -377,16 +400,17 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
         D3D12_GPU_VIRTUAL_ADDRESS paletteAddress = m_identityPalette->GetGPUVirtualAddress();
         if (!item.bones.empty())
         {
-            if (paletteUsed + kPaletteBytes > kPaletteRegionBytes)
+            const std::size_t count = std::min<std::size_t>(item.bones.size(), soulgem::kSgmMaxBones);
+            const UINT64 bytes = (count * sizeof(XMFLOAT4X4) + kPaletteAlignment - 1) & ~(kPaletteAlignment - 1);
+            if (paletteUsed + bytes > kPaletteRegionBytes)
             {
                 OutputDebugStringA("[Renderer] too many skinned draws this frame; the extra draw is skipped\n");
                 continue;
             }
-            const std::size_t count = std::min<std::size_t>(item.bones.size(), soulgem::kSgmMaxBones);
             std::memcpy(m_paletteRingMapped + paletteRegion + paletteUsed, item.bones.data(),
                         count * sizeof(XMFLOAT4X4));
             paletteAddress = m_paletteRing->GetGPUVirtualAddress() + paletteRegion + paletteUsed;
-            paletteUsed += kPaletteBytes;
+            paletteUsed += bytes;
         }
         list->SetGraphicsRootConstantBufferView(2, paletteAddress);
 
@@ -397,6 +421,7 @@ void SceneRenderer::Render(ID3D12GraphicsCommandList* list, UINT frameIndex, flo
                 item.world,
                 {item.color.x * submesh.color[0], item.color.y * submesh.color[1], item.color.z * submesh.color[2],
                  item.color.w * submesh.color[3]},
+                submesh.emissive,
             };
             list->SetGraphicsRoot32BitConstants(1, kObjectConstantDwords, &constants, 0);
             list->DrawIndexedInstanced(submesh.indexCount, 1, submesh.indexStart, 0, 0);

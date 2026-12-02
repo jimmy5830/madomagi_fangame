@@ -1,6 +1,8 @@
 #include "Common/Collision/Intersect.h"
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace collision
 {
@@ -132,6 +134,44 @@ bool SweptSphereVsCapsule(const Segment& path, float radius, const Capsule& caps
     }
 
     outHit = {hi, PointAt(path, hi)};
+    return true;
+}
+
+bool SweptSphereVsAabb(const Segment& path, float radius, const Vec3& boxMin, const Vec3& boxMax,
+                       SweepHit& outHit) noexcept
+{
+    const Vec3 d = path.b - path.a;
+    const float origin[3]{path.a.x, path.a.y, path.a.z};
+    const float delta[3]{d.x, d.y, d.z};
+    const float lo[3]{boxMin.x - radius, boxMin.y - radius, boxMin.z - radius};
+    const float hi[3]{boxMax.x + radius, boxMax.y + radius, boxMax.z + radius};
+    float enter = 0.0f;
+    float leave = 1.0f;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (std::fabs(delta[axis]) < 1e-8f)
+        {
+            if (origin[axis] < lo[axis] || origin[axis] > hi[axis])
+            {
+                return false; // parallel to this slab and outside it
+            }
+            continue;
+        }
+        const float inv = 1.0f / delta[axis];
+        float t0 = (lo[axis] - origin[axis]) * inv;
+        float t1 = (hi[axis] - origin[axis]) * inv;
+        if (t0 > t1)
+        {
+            std::swap(t0, t1);
+        }
+        enter = std::max(enter, t0);
+        leave = std::min(leave, t1);
+        if (enter > leave)
+        {
+            return false;
+        }
+    }
+    outHit = {enter, PointAt(path, enter)};
     return true;
 }
 

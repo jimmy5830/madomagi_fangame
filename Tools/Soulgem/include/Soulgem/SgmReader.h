@@ -32,6 +32,7 @@ enum class SgmError : std::uint8_t
     SectionMisaligned,
     IndexOutOfRange,
     SubmeshOutOfRange,
+    BadSubmeshMaterial,
     BadBoneCount,
     BadBoneHierarchy,
     BadJointIndex,
@@ -55,6 +56,11 @@ struct SgmView
     [[nodiscard]] bool Index32() const noexcept { return (header->flags & kSgmFlagIndex32) != 0; }
     [[nodiscard]] std::uint32_t IndexStride() const noexcept { return Index32() ? 4u : 2u; }
     [[nodiscard]] std::uint32_t IndexAt(std::size_t i) const noexcept;
+    // Emissive factor of submesh `i` in [0, 1]; 0 for files older than v2.2, which had no such field.
+    [[nodiscard]] float SubmeshEmissive(std::size_t i) const noexcept
+    {
+        return header->versionMinor >= 2 ? submeshes[i].emissive : 0.0f;
+    }
 
     // Keys of clip `clip`, frame-major: keys[frame * bones.size() + bone].
     [[nodiscard]] std::span<const SgmBoneKey> ClipKeys(std::size_t clip) const noexcept;

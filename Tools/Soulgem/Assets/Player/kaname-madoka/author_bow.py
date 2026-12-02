@@ -2,7 +2,7 @@
 
 docs/archer.md sections 4 and 5. Run inside Blender with Madoka.blend open (Scripting tab, or the MCP), after
 author_locomotion.py, then save the .blend:
-    exec(open(r"<repo>/Tools/Soulgem/Assets/kaname-madoka/author_bow.py").read())
+    exec(open(r"<repo>/Tools/Soulgem/Assets/Player/kaname-madoka/author_bow.py").read())
 
 What it does
   1. Socket bones (deform, no vertex weights, so the cook keeps them in the palette):

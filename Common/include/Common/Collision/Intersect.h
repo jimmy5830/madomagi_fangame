@@ -33,6 +33,11 @@ struct SweepHit
 [[nodiscard]] bool SweptSphereVsCapsule(const Segment& path, float radius, const Capsule& capsule,
                                         SweepHit& outHit) noexcept;
 
+// Sphere of `radius` swept along `path` vs the axis-aligned box [boxMin, boxMax] (level walls): slab test on the box
+// grown by `radius`, its rounded edges taken as square (a hair larger than exact). A path starting inside hits at 0.
+[[nodiscard]] bool SweptSphereVsAabb(const Segment& path, float radius, const math::Vec3& boxMin,
+                                     const math::Vec3& boxMax, SweepHit& outHit) noexcept;
+
 // Lightning Swordsman: slash volume vs capsule.
 [[nodiscard]] bool ObbVsCapsule(const Obb& obb, const Capsule& capsule) noexcept;
 

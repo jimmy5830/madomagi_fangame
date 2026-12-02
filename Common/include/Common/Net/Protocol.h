@@ -39,6 +39,7 @@ enum class PacketId : std::uint16_t
     C2S_FireArrow,         // Frost Archer primary attack
     C2S_SwordSlash,        // Lightning Swordsman primary attack
     C2S_Ping,
+    C2S_KillReport,        // the shooter saw its kill (appended: keeps earlier wire ids stable)
     C2S_End,               // sentinel, not a real packet
 
     // Server -> Client : 2000 range
@@ -54,6 +55,11 @@ enum class PacketId : std::uint16_t
     S2C_EnemySpawn,        // an enemy became visible (room start, respawn, or sent to a joining player)
     S2C_EnemyState,        // authoritative enemy transform + hp + FSM state, 30 Hz
     S2C_EnemyDespawn,      // an enemy died; it is no longer a target
+    S2C_KillCount,         // a player's authoritative monster kill count
+    S2C_PlayerHit,         // a player took enemy damage (+ its hp after)
+    S2C_EnemyBoltFire,     // a ranged enemy shot a bolt (clients fly it themselves)
+    S2C_EnemyBoltHit,      // that bolt struck a player and stopped
+    S2C_TorchLit,          // an arrow struck a dungeon torch (or the puzzle state for a joiner)
     S2C_End,               // sentinel, not a real packet
 };
 

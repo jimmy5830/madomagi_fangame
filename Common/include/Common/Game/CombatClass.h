@@ -31,6 +31,12 @@ struct CharacterBounds
     static constexpr float kAttackHeight = 1.3f; // arrow muzzle / sword center above the feet
 };
 
+// Player health, identical for every class: the room owns it, clients only show it (S2C_PlayerHit).
+struct PlayerTuning
+{
+    static constexpr std::uint16_t kMaxHp = 100; // a player joins (and enters a map) with this much
+};
+
 [[nodiscard]] constexpr collision::Capsule MakeCharacterCapsule(const math::Vec3& feet) noexcept
 {
     return {feet + math::Vec3{0.0f, CharacterBounds::kRadius, 0.0f},
@@ -43,10 +49,8 @@ struct FrostArcherTuning
     static constexpr float kArrowSpeed = 60.0f;  // m/s
     static constexpr float kArrowRadius = 0.1f;  // swept sphere radius
     static constexpr float kMaxRange = 80.0f;    // m
-    static constexpr std::uint16_t kDamage = 35;
-    // Damage an arrow hit actually applies. Until HP and damage numbers exist an arrow kills outright
-    // (docs/archer.md section 8); switch this to kDamage then, the rest of the flow stays the same.
-    static constexpr std::uint16_t kAppliedDamage = 0xFFFF;
+    static constexpr std::uint16_t kDamage = 50;            // basic shot on any hit volume
+    static constexpr std::uint16_t kWeakPointDamage = 100;  // shot on an exposed weak point (BossLaser.h)
     static constexpr std::uint32_t kCooldownMs = 600; // measured from the release (firing) moment
     static constexpr std::uint32_t kShardsPerImpact = 2048; // GPU frost crystal burst
     static constexpr std::uint32_t kMaxShards = 65536;      // StructuredBuffer capacity (50k+ target)

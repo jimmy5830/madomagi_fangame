@@ -1,8 +1,8 @@
-// Basic lit shader for skinned and rigid opaque meshes (player model, world spheres).
+// Basic lit shader for skinned and rigid opaque meshes (player model, bow and arrows, enemy cubes).
 //
 // Root signature (built in C++, SceneRenderer.cpp):
 //   b0  root CBV        FrameConstants  - once per frame
-//   b1  root constants  ObjectConstants - per draw (world matrix + color, 20 DWORDs)
+//   b1  root constants  ObjectConstants - per draw (world matrix + color + emissive, 24 DWORDs)
 //   b2  root CBV        BonePalette     - per draw; identity for rigid meshes, a posed palette for skinned ones
 //
 // Vertices carry up to 4 bone influences. Rigid primitives use bone 0 with weight 1 and the identity palette,
@@ -18,13 +18,20 @@ cbuffer FrameConstants : register(b0)
     float g_ambient;
     float3 g_cameraPos;
     float g_rimStrength;
+    float3 g_fogColor;   // equals the clear color, so distant geometry dissolves into the sky
+    float g_fogDensity;  // per metre; 0 disables fog
+    float g_fogStart;    // metres from the camera before fog begins
 };
 
 cbuffer ObjectConstants : register(b1)
 {
     row_major float4x4 g_world;
     float4 g_color;
+    float g_emissive;    // 0 = lit, 1 = unlit self-illuminated (cooked from Emission materials)
 };
+
+// Glowing surfaces keep this share of their fog-free color even far away.
+static const float kEmissiveFogResistance = 0.6f;
 
 cbuffer BonePalette : register(b2)
 {
@@ -76,5 +83,10 @@ float4 PSMain(PSInput input) : SV_TARGET
     const float rim = pow(1.0f - saturate(dot(n, toCamera)), 3.0f) * g_rimStrength;
 
     const float3 lit = g_color.rgb * (g_ambient + (1.0f - g_ambient) * diffuse) + rim;
-    return float4(saturate(lit), g_color.a);
+    const float3 shaded = lerp(saturate(lit), g_color.rgb, g_emissive);
+
+    const float distance = length(g_cameraPos - input.worldPos);
+    float fog = 1.0f - exp(-g_fogDensity * max(distance - g_fogStart, 0.0f));
+    fog *= 1.0f - kEmissiveFogResistance * g_emissive;
+    return float4(saturate(lerp(shaded, g_fogColor, fog)), g_color.a);
 }

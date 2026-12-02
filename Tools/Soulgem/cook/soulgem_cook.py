@@ -4,7 +4,7 @@ Runs inside Blender (headless):
 
     blender -b --factory-startup --python-exit-code 1 Model.blend \
         --python soulgem_cook.py -- --out Model.sgm [--objects A,B] [--pivot feet] [--forward=-Y] \
-        [--scale 1.0] [--oneshot Jump,Attack]
+        [--scale 1.0] [--oneshot Jump,Attack] [--actions Idle,Walk,Jump,Attack] [--palette-texture Paint.png]
 
 What it does, in order:
   1. Skeleton: the deform bones of the armature the meshes are bound to, parents before children.
@@ -37,11 +37,11 @@ import numpy as np
 
 SGM_MAGIC = 0x4D454753  # "SGEM"
 SGM_VERSION_MAJOR = 2
-SGM_VERSION_MINOR = 1  # 1: SgmBone.bindHead
+SGM_VERSION_MINOR = 2  # 1: SgmBone.bindHead, 2: SgmSubmesh.emissive
 SGM_FLAG_INDEX32 = 1 << 0
 SGM_CLIP_FLAG_LOOP = 1 << 0
 SECTION_ALIGNMENT = 16
-MAX_NAME_LENGTH = 40
+MAX_NAME_LENGTH = 36
 MAX_BONE_NAME_LENGTH = 32
 MAX_BONES = 256
 CLIP_SAMPLE_RATE = 30
@@ -51,7 +51,7 @@ INFLUENCES = 4
 HEADER_FORMAT = "<IHH" + "I" * 8 + "3f3f" + "Q" * 6 + "IIQ"  # SgmHeader, 128 bytes
 VERTEX_DTYPE = np.dtype([("position", "<f4", 3), ("normal", "<f4", 3),
                          ("joints", "u1", 4), ("weights", "u1", 4)])  # SgmVertex, 32 bytes
-SUBMESH_FORMAT = "<II4f40s"                       # SgmSubmesh, 64 bytes
+SUBMESH_FORMAT = "<II4f36sf"                      # SgmSubmesh, 64 bytes (emissive in v2.2)
 BONE_FORMAT = "<32si" + "3f" + "16f"            # SgmBone, 112 bytes (bindHead in v2.1)
 CLIP_FORMAT = "<32sIIIIQQ"                        # SgmClip, 64 bytes
 BONE_KEY_DTYPE = np.dtype([("translation", "<f4", 3), ("rotation", "<f4", 4), ("pad", "<f4")])  # 32 bytes
@@ -84,12 +84,20 @@ def parse_args():
     parser = argparse.ArgumentParser(prog="soulgem_cook", description="Cook a .blend scene into a .sgm mesh")
     parser.add_argument("--out", required=True, help="output .sgm path")
     parser.add_argument("--objects", default="", help="comma-separated object names (default: every renderable mesh)")
+    parser.add_argument("--collections", default="",
+                        help="comma-separated collection names; cooks their meshes, child collections included "
+                             "(keeps render-only helpers such as fog volumes out of the game mesh)")
     parser.add_argument("--pivot", choices=("object", "feet", "center"), default="object",
                         help="object: keep world origin; feet: bind-pose bounds bottom-center at origin; center: bounds center")
     parser.add_argument("--forward", choices=tuple(AXIS_MATRICES), default="-Y",
                         help="axis the model faces in Blender, written --forward=-Y; it will face engine +Z")
     parser.add_argument("--scale", type=float, default=1.0, help="uniform scale applied after conversion")
     parser.add_argument("--oneshot", default="", help="comma-separated action names that do not loop (default: all loop)")
+    parser.add_argument("--actions", default="",
+                        help="comma-separated action names to cook (default: every action in the .blend)")
+    parser.add_argument("--palette-texture", default="",
+                        help="flat-colour texture (PNG) to bake into per-triangle material colours: each triangle "
+                             "takes the palette colour under its UVs, one submesh per colour (no runtime textures)")
     return parser.parse_args(argv)
 
 
@@ -153,13 +161,30 @@ def decompose_local(local):
 
 # ----------------------------------------------------------------------------------------------- scene reading
 
-def select_objects(names):
+def split_names(names):
+    return [n.strip() for n in names.split(",") if n.strip()]
+
+
+def select_objects(names, collections):
+    if names and collections:
+        raise CookError("--objects and --collections are mutually exclusive")
     if names:
-        wanted = [n.strip() for n in names.split(",") if n.strip()]
+        wanted = split_names(names)
         missing = [n for n in wanted if n not in bpy.data.objects]
         if missing:
             raise CookError(f"objects not found: {', '.join(missing)}")
         objects = [bpy.data.objects[n] for n in wanted]
+    elif collections:
+        wanted = split_names(collections)
+        missing = [n for n in wanted if n not in bpy.data.collections]
+        if missing:
+            raise CookError(f"collections not found: {', '.join(missing)}")
+        unique = {}
+        for name in wanted:
+            for obj in bpy.data.collections[name].all_objects:
+                if not obj.hide_render:
+                    unique[obj.name] = obj
+        objects = list(unique.values())
     else:
         scene = bpy.context.scene
         objects = [o for o in scene.objects if o.type == "MESH" and not o.hide_render]
@@ -219,9 +244,14 @@ def build_skeleton(armature):
 
 
 def material_color(material):
-    """Linear RGBA base color: Principled BSDF input if present, else the viewport color, else white."""
+    """(linear RGBA, emissive) of a material.
+
+    Principled BSDF: its Base Color input, lit (emissive 0). The engine has no textures yet, so a linked Base Color
+    contributes only its unlinked default value: set that to the material's representative color.
+    Otherwise an Emission shader: its color, unlit (emissive 1). Otherwise the viewport color, else white.
+    """
     if material is None:
-        return (1.0, 1.0, 1.0, 1.0)
+        return (1.0, 1.0, 1.0, 1.0), 0.0
     tree = getattr(material, "node_tree", None)
     if tree is not None:
         # Look nodes and sockets up by type/identifier: display names are localized.
@@ -233,8 +263,100 @@ def material_color(material):
             if base is not None:
                 r, g, b, _ = base.default_value
                 a = float(alpha.default_value) if alpha is not None else 1.0
-                return (float(r), float(g), float(b), a)
-    return tuple(float(c) for c in material.diffuse_color)
+                return (float(r), float(g), float(b), a), 0.0
+        emission = next((n for n in tree.nodes if n.type == "EMISSION"), None)
+        if emission is not None:
+            color = {s.identifier: s for s in emission.inputs}.get("Color")
+            if color is not None:
+                r, g, b, _ = color.default_value
+                return (float(r), float(g), float(b), 1.0), 1.0
+    return tuple(float(c) for c in material.diffuse_color), 0.0
+
+
+def srgb_to_linear(c):
+    c = np.asarray(c, dtype=np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+class PaletteTexture:
+    """A hand-painted flat-colour texture reduced to a small palette, so the engine (no textures yet) can draw it
+    as per-material colours.
+
+    Palette: texels are binned on a 6-level-per-channel grid; every bin holding at least MIN_SHARE of the image is
+    one palette colour (the mean of its texels). Anti-aliased edges between paint areas are thin, so they fall
+    under the threshold and never become colours of their own.
+    Triangles: sampled at the UV centroid and at three points pulled 60% toward each corner; the most common
+    palette colour wins (the centroid breaks ties). A sliver that straddles a painted outline thus takes the
+    colour it mostly covers instead of whatever lies exactly at its centre.
+    """
+
+    LEVELS = 6
+    MIN_SHARE = 0.003
+    WEIGHTS = np.array([[1 / 3, 1 / 3, 1 / 3], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]])
+
+    def __init__(self, path):
+        if not os.path.isfile(path):
+            raise CookError(f"palette texture not found: {path}")
+        image = bpy.data.images.load(path, check_existing=False)
+        try:
+            width, height = image.size
+            if width == 0 or height == 0:
+                raise CookError(f"palette texture is empty: {path}")
+            pixels = np.empty(width * height * 4, dtype=np.float32)
+            image.pixels.foreach_get(pixels)  # byte images: stored (sRGB) values / 255, rows bottom to top
+        finally:
+            bpy.data.images.remove(image)
+        self.width, self.height = width, height
+        self.texels = pixels.reshape(height, width, 4)[:, :, :3].astype(np.float64)
+
+        flat = self.texels.reshape(-1, 3)
+        bins = np.rint(flat * (self.LEVELS - 1)).astype(np.int64) @ np.array([self.LEVELS ** 2, self.LEVELS, 1])
+        unique, inverse, counts = np.unique(bins, return_inverse=True, return_counts=True)
+        keep = np.flatnonzero(counts >= self.MIN_SHARE * len(flat))
+        keep = keep[np.argsort(-counts[keep], kind="stable")]  # most painted colour first: stable submesh order
+        inverse = inverse.reshape(-1)
+        accepted = []
+        for b in keep:
+            candidate = flat[inverse == b].mean(axis=0)
+            # Long outlines leave enough anti-aliased texels to pass MIN_SHARE, but such a blend lies on the
+            # segment between the two paints it mixes (white/black -> grey, blue/black -> navy): drop it.
+            if not any(self._on_segment(candidate, p, q) for i, p in enumerate(accepted) for q in accepted[i + 1:]):
+                accepted.append(candidate)
+        self.colors_srgb = np.array(accepted)
+        if len(self.colors_srgb) == 0:
+            raise CookError(f"palette texture has no dominant colours: {path}")
+        log(f"palette texture {os.path.basename(path)} ({width}x{height}): {len(self.colors_srgb)} colours "
+            + " ".join("#%02x%02x%02x" % tuple(int(round(v * 255)) for v in c) for c in self.colors_srgb))
+
+    BLEND_TOLERANCE = 0.08  # sRGB distance from the segment between two paints that still counts as their blend
+
+    @classmethod
+    def _on_segment(cls, c, p, q):
+        d = q - p
+        t = float(np.clip(np.dot(c - p, d) / max(float(np.dot(d, d)), 1e-12), 0.0, 1.0))
+        return float(np.linalg.norm(c - (p + t * d))) < cls.BLEND_TOLERANCE
+
+    def color(self, index):
+        r, g, b = srgb_to_linear(self.colors_srgb[index])
+        return (float(r), float(g), float(b), 1.0)
+
+    def classify(self, corner_uvs):
+        """corner_uvs: (triangles, 3, 2) -> palette index per triangle."""
+        points = np.einsum("sk,tkc->tsc", self.WEIGHTS, corner_uvs)  # (triangles, samples, 2)
+        u = np.mod(points[..., 0], 1.0)
+        v = np.mod(points[..., 1], 1.0)
+        x = np.minimum((u * self.width).astype(np.int64), self.width - 1)
+        y = np.minimum((v * self.height).astype(np.int64), self.height - 1)
+        samples = self.texels[y, x]  # (triangles, samples, 3)
+        distance = np.linalg.norm(samples[:, :, None, :] - self.colors_srgb[None, None, :, :], axis=-1)
+        nearest = distance.argmin(axis=-1)  # (triangles, samples)
+        # The centroid's vote weighs 1.5: it wins against one disagreeing corner sample (or three that all differ),
+        # but two corner samples that agree outvote it.
+        votes = np.zeros((len(nearest), len(self.colors_srgb)), dtype=np.float64)
+        rows = np.arange(len(nearest))
+        for s in range(nearest.shape[1]):
+            np.add.at(votes, (rows, nearest[:, s]), 1.5 if s == 0 else 1.0)
+        return votes.argmax(axis=1)
 
 
 def read_corner_normals(mesh, corner_count):
@@ -279,8 +401,12 @@ def skin_vertices(obj, mesh, palette):
     return joints, weights, unweighted
 
 
-def extract(objects, axis, palette):
-    """Per-corner engine-space positions/normals (before scale and pivot), skinning and material ids."""
+def extract(objects, axis, palette, texture=None):
+    """Per-corner engine-space positions/normals (before scale and pivot), skinning and material ids.
+
+    With a PaletteTexture, every triangle of an object that has a UV map is split off its material into
+    '<material>#<k>' carrying palette colour k (objects without UVs keep their plain material colour).
+    """
     depsgraph = bpy.context.evaluated_depsgraph_get()
     material_keys = []  # global material list, index = submesh slot
     material_lookup = {}
@@ -336,7 +462,26 @@ def extract(objects, axis, palette):
                     material_keys.append((key, material_color(material)))
                 slot_to_global.append(material_lookup[key])
             local_mat = np.clip(local_mat, 0, len(slot_to_global) - 1)
-            tri_materials.append(np.asarray(slot_to_global, dtype=np.int32)[local_mat])
+            global_mat = np.asarray(slot_to_global, dtype=np.int32)[local_mat]
+
+            uv_layer = mesh.uv_layers.active
+            if texture is not None and uv_layer is not None:
+                uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+                uv_layer.data.foreach_get("uv", uvs)
+                corner_uvs = uvs.reshape(-1, 2).astype(np.float64)[loops.reshape(-1, 3)]
+                colors = texture.classify(corner_uvs)
+                baked = np.empty_like(global_mat)
+                for material_id, color_id in {(int(m), int(c)) for m, c in zip(global_mat, colors)}:
+                    base_name = material_keys[material_id][0]
+                    key = f"{base_name}#{color_id}"
+                    if key not in material_lookup:
+                        material_lookup[key] = len(material_keys)
+                        material_keys.append((key, (texture.color(color_id), 0.0)))
+                    baked[(global_mat == material_id) & (colors == color_id)] = material_lookup[key]
+                global_mat = baked
+            elif texture is not None:
+                log(f"warning: '{obj.name}' has no UV map; it keeps its material colour")
+            tri_materials.append(global_mat)
 
             tri_corners.append(loops.reshape(-1, 3) + corner_base)
             corner_base += len(mesh.loops)
@@ -392,8 +537,9 @@ def action_bone_names(action):
     return names
 
 
-def sample_clips(armature, bones, parents, scene, to_engine, from_engine, oneshot):
-    """Samples every action at a fixed 30 fps. Returns Clip objects in engine space, root motion removed."""
+def sample_clips(armature, bones, parents, scene, to_engine, from_engine, oneshot, only=frozenset()):
+    """Samples every action (or only the ones named in `only`) at a fixed 30 fps. Returns Clip objects in engine
+    space, root motion removed."""
     fps = scene.render.fps / scene.render.fps_base
     arm_world = np.array(armature.matrix_world, dtype=np.float64)
     root = parents.index(-1)  # the first root in palette order drives the horizontal root motion
@@ -403,7 +549,12 @@ def sample_clips(armature, bones, parents, scene, to_engine, from_engine, onesho
     clips = []
     try:
         armature.data.pose_position = "POSE"
+        missing_only = sorted(only - {a.name for a in bpy.data.actions})
+        if missing_only:
+            raise CookError(f"--actions names unknown action(s): {', '.join(missing_only)}")
         for action in sorted(bpy.data.actions, key=lambda a: a.name):
+            if only and action.name not in only:
+                continue
             start, end = action.frame_range
             if end <= start:
                 continue
@@ -495,9 +646,10 @@ def build_submeshes(tri_materials, material_keys):
     submeshes = []
     for material_id in np.unique(tri_materials):
         tri_ids = np.flatnonzero(tri_materials == material_id)
-        name, color = material_keys[int(material_id)]
+        name, (color, emissive) = material_keys[int(material_id)]
         encoded = name.encode("utf-8")[:MAX_NAME_LENGTH - 1]
-        submeshes.append(struct.pack(SUBMESH_FORMAT, int(tri_ids[0]) * 3, len(tri_ids) * 3, *color, encoded))
+        submeshes.append(struct.pack(SUBMESH_FORMAT, int(tri_ids[0]) * 3, len(tri_ids) * 3, *color, encoded,
+                                     emissive))
     return submeshes
 
 
@@ -572,7 +724,7 @@ def write_sgm(path, vertices, indices, submeshes, bone_names, bone_parents, bind
 def main():
     args = parse_args()
     scene = bpy.context.scene
-    objects = select_objects(args.objects)
+    objects = select_objects(args.objects, args.collections)
     armature = find_armature(objects)
     axis = AXIS_MATRICES[args.forward]
     scale = args.scale
@@ -589,7 +741,9 @@ def main():
         bone_names, palette = ["Root"], {}
         original_pose_position = None
 
-    positions_u, normals, joints, weights, tri_corners, tri_materials, material_keys = extract(objects, axis, palette)
+    texture = PaletteTexture(os.path.abspath(args.palette_texture)) if args.palette_texture else None
+    positions_u, normals, joints, weights, tri_corners, tri_materials, material_keys = extract(objects, axis, palette,
+                                                                                              texture)
     offset = pivot_offset(positions_u, args.pivot)
 
     # Similarity transform from Blender world space to the engine: C = T(-s*offset) * S(s) * A.
@@ -611,7 +765,8 @@ def main():
             inverse_binds.append(np.linalg.inv(bind_engine).T.astype(np.float32))  # row-major
             bind_heads.append((to_engine @ bind_world[:, 3])[:3].astype(np.float32))  # head = bone origin
         clips = sample_clips(armature, bones, parents, scene, to_engine, from_engine,
-                             {n.strip() for n in args.oneshot.split(",") if n.strip()})
+                             {n.strip() for n in args.oneshot.split(",") if n.strip()},
+                             frozenset(n.strip() for n in args.actions.split(",") if n.strip()))
         armature.data.pose_position = original_pose_position
     else:
         inverse_binds = [np.eye(4, dtype=np.float32)]

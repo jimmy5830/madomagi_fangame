@@ -6,6 +6,7 @@
 #include "Soulgem/SgmReader.h"
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace
@@ -178,6 +179,27 @@ void TestRejectsBadIndicesAndSubmeshes()
     CHECK(Parse(file) == SgmError::SubmeshOutOfRange);
 }
 
+void TestSubmeshEmissive()
+{
+    TestFile file = MakeValidFile();
+    file.Submesh().emissive = 1.0f;
+    SgmView view;
+    CHECK(ParseSgm(file.bytes, view) == SgmError::None);
+    CHECK(test::Near(view.SubmeshEmissive(0), 1.0f));
+
+    file.Submesh().emissive = 1.5f;
+    CHECK(Parse(file) == SgmError::BadSubmeshMaterial);
+    file.Submesh().emissive = std::numeric_limits<float>::quiet_NaN();
+    CHECK(Parse(file) == SgmError::BadSubmeshMaterial);
+
+    // v2.1 files: these bytes were the tail of a 40-byte name; never validated or read as a factor.
+    file = MakeValidFile();
+    file.Header().versionMinor = 1;
+    std::memcpy(&file.Submesh().emissive, "abcd", 4);
+    CHECK(ParseSgm(file.bytes, view) == SgmError::None);
+    CHECK(view.SubmeshEmissive(0) == 0.0f);
+}
+
 void TestRejectsBadSkeleton()
 {
     TestFile file = MakeValidFile();
@@ -242,6 +264,7 @@ int main()
         {"RejectsTruncatedAndForeignFiles", TestRejectsTruncatedAndForeignFiles},
         {"RejectsSectionsPastEnd", TestRejectsSectionsPastEnd},
         {"RejectsBadIndicesAndSubmeshes", TestRejectsBadIndicesAndSubmeshes},
+        {"SubmeshEmissive", TestSubmeshEmissive},
         {"RejectsBadSkeleton", TestRejectsBadSkeleton},
         {"RejectsBadSkinning", TestRejectsBadSkinning},
         {"RejectsBadClips", TestRejectsBadClips},

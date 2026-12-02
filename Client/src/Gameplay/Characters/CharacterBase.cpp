@@ -1,6 +1,7 @@
 #include "Gameplay/Characters/CharacterBase.h"
 
 #include "Gameplay/Characters/MadokaBase.h"
+#include "Gameplay/Characters/SayakaBase.h"
 
 namespace client::gameplay
 {
@@ -22,9 +23,17 @@ std::unique_ptr<CharacterBase> CreateCharacter(CharacterId id)
     {
     case CharacterId::Madoka:
         return std::make_unique<MadokaBase>();
+    case CharacterId::Sayaka:
+        return std::make_unique<SayakaBase>();
     default:
         return nullptr;
     }
+}
+
+CharacterId NextCharacter(CharacterId id) noexcept
+{
+    const auto next = static_cast<std::uint8_t>(static_cast<std::uint8_t>(id) + 1);
+    return next >= static_cast<std::uint8_t>(CharacterId::Count) ? CharacterId::Madoka : static_cast<CharacterId>(next);
 }
 
 } // namespace client::gameplay

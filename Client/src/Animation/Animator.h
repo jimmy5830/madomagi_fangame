@@ -45,8 +45,10 @@ public:
     // Returns the number of masked bones.
     std::size_t SetUpperBodyMask(std::span<const std::string_view> roots);
     // Starts (or crossfades to) `clipName` on the upper layer and fades the layer in over `fadeSeconds`.
-    // A clip that is already playing keeps its time. Returns false for an unknown clip.
-    bool PlayUpper(std::string_view clipName, float fadeSeconds);
+    // A clip that is already playing keeps its time, unless `restart`: then a new instance starts from its first
+    // frame, crossfading from the one still showing (a second slash while the first is fading out).
+    // Returns false for an unknown clip.
+    bool PlayUpper(std::string_view clipName, float fadeSeconds, bool restart = false);
     // Fades the upper layer out over `fadeSeconds`; the masked bones return to the base layer.
     void StopUpper(float fadeSeconds) noexcept;
     [[nodiscard]] float UpperWeight() const noexcept { return m_upperWeight; }

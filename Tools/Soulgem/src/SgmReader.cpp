@@ -52,6 +52,8 @@ std::string_view ToString(SgmError error) noexcept
         return "index references a missing vertex";
     case SgmError::SubmeshOutOfRange:
         return "submesh index range invalid";
+    case SgmError::BadSubmeshMaterial:
+        return "submesh emissive factor outside [0, 1]";
     case SgmError::BadBoneCount:
         return "bone count must be between 1 and 256";
     case SgmError::BadBoneHierarchy:
@@ -200,6 +202,11 @@ SgmError ParseSgm(std::span<const std::byte> bytes, SgmView& out) noexcept
             submesh.indexCount > header->indexCount - submesh.indexStart)
         {
             return SgmError::SubmeshOutOfRange;
+        }
+        // v2.2+: the emissive factor must be a real blend weight (rejects NaN as well).
+        if (header->versionMinor >= 2 && !(submesh.emissive >= 0.0f && submesh.emissive <= 1.0f))
+        {
+            return SgmError::BadSubmeshMaterial;
         }
     }
 

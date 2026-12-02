@@ -70,6 +70,24 @@ void TestIntegrateMovesForwardAndClamps()
     CHECK(test::Near(edge.position.x, game::MovementTuning::kArenaHalfExtent));
 }
 
+void TestDungeonRoomHasNoEnemiesAndWallsBlock()
+{
+    rm::GameRoom room(game::MapId::DungeonTest2);
+    CHECK(room.Map() == game::MapId::DungeonTest2);
+    std::array<combat::TargetView, rm::kMaxTargets> targets{};
+    CHECK(room.CollectTargets(targets) == 0); // DungeonTest2 spawns no enemies
+
+    // Integrate resolves the map's walls: running +X at z = 4 (beside the east door) stops at Start's east wall.
+    const std::span<const game::WallBox> walls = game::GetMap(game::MapId::DungeonTest2).walls;
+    rm::Kinematics k{};
+    k.position = {0.0f, 0.0f, 4.0f};
+    for (int i = 0; i < 120; ++i)
+    {
+        rm::Integrate(k, 1.0f, 0.0f, 0.0f, true, false, static_cast<float>(game::kTickSeconds), walls);
+    }
+    CHECK(test::Near(k.position.x, 6.75f - game::CharacterBounds::kRadius));
+}
+
 void TestIntegrateJumpsAgainstGravity()
 {
     const auto dt = static_cast<float>(game::kTickSeconds);
@@ -98,10 +116,10 @@ void TestRoomEnemiesAreArrowTargets()
     rm::GameRoom room;
     std::array<combat::TargetView, rm::kMaxTargets> targets{};
     std::size_t count = room.CollectTargets(targets);
-    CHECK(count == game::kEnemySpawns.size()); // no players yet: only the spawn table
+    CHECK(count == game::maps::kTestEnemySpawns.size()); // no players yet: only the spawn table
 
     // Shoot from the origin straight at the first spawn: the server's arrow sweep hits that enemy.
-    const math::Vec3 goal = game::kEnemySpawns[0].position;
+    const math::Vec3 goal = game::maps::kTestEnemySpawns[0].position;
     const auto hit = combat::ValidateArrow(1, {0.0f, 0.0f, 0.0f}, math::Normalize(goal),
                                                    std::span(targets.data(), count));
     CHECK(hit.has_value());
@@ -114,8 +132,8 @@ void TestRoomEnemiesAreArrowTargets()
     CHECK(enemy != nullptr && test::Near(enemy->position.x, goal.x) && test::Near(enemy->position.z, goal.z));
 
     CHECK(room.ApplyDamage(hit->targetId, 1000) == en::DamageResult::Killed);
-    CHECK(room.CollectTargets(targets) == game::kEnemySpawns.size() - 1);
-    CHECK(room.ApplyDamage(1, 10) == en::DamageResult::Ignored); // player ids have no hp yet
+    CHECK(room.CollectTargets(targets) == game::maps::kTestEnemySpawns.size() - 1);
+    CHECK(room.ApplyDamage(1, 10) == en::DamageResult::Ignored); // no player 1 in this room
 }
 
 template <net::Packet T>
@@ -137,9 +155,78 @@ const en::Enemy* FirstAliveEnemy(const rm::GameRoom& room, std::uint32_t skipId 
     return nullptr;
 }
 
-// C2S_FireArrow is validated from the room's own transform: the first enemy on the path dies (despawn), replays
-// and shots inside the cooldown are dropped, and a swordsman cannot fire arrows at all.
-void TestRoomFireArrowKillsAndKeepsCooldown()
+// The dungeon's torch puzzle is the room's: an archer's arrow lights the torch it strikes (a second arrow on it changes
+// nothing), and after all three the puzzle is solved. Walls stop arrows: the North torch, hidden from the spawn behind
+// Start's north wall, is lit only once the archer stands in line with the north door. A swordsman cannot light one.
+void TestRoomArrowsLightDungeonTorches()
+{
+    rm::GameRoom room(game::MapId::DungeonTest2);
+    const rm::Connection archer{nullptr, 1, 0};
+    auto login = net::MakePacket<net::C2S_Login>();
+    std::memcpy(login.nickname, "bot", 3);
+    login.classType = game::ClassType::FrostArcher;
+    room.OnPacket(archer, Bytes(login));
+    CHECK(room.PlayerCount() == 1);
+    CHECK(room.Torches().TorchCount() == 3 && room.Torches().LitMask() == 0);
+    CHECK(test::Near(room.PlayerPosition(1).x, 5.0f) && test::Near(room.PlayerPosition(1).z, 0.0f)); // SpawnPoint(0)
+
+    auto fire = net::MakePacket<net::C2S_FireArrow>();
+    const auto shootAt = [&](std::size_t index) {
+        const math::Vec3 muzzle =
+            room.PlayerPosition(1) + math::Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f};
+        fire.aimDirection = math::Normalize(game::TorchFlamePosition(room.Torches().Spot(index)) - muzzle);
+        ++fire.inputSeq;
+        room.OnPacket(archer, Bytes(fire));
+        for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
+        {
+            room.Tick();
+        }
+    };
+    shootAt(0); // North, from (5, 0, 0): its line leaves Start beside the north door, into the wall
+    CHECK(room.Torches().LitMask() == 0);
+    shootAt(2); // East and West stand in line with their doors (z = 0)
+    CHECK(room.Torches().LitMask() == 0b100 && !room.Torches().Solved());
+    shootAt(2); // already burning
+    CHECK(room.Torches().LitMask() == 0b100);
+    shootAt(1);
+    CHECK(room.Torches().LitMask() == 0b110 && !room.Torches().Solved());
+
+    // Run west (yaw -90 degrees faces -X) until in line with the north door, then the North torch is in sight.
+    auto move = net::MakePacket<net::C2S_MoveInput>();
+    move.yaw = -math::kPi / 2.0f;
+    move.buttons = net::kMoveButtonSprint;
+    for (std::uint32_t i = 0; i < 3 * game::kTickRateHz && room.PlayerPosition(1).x > 0.3f; ++i)
+    {
+        move.inputSeq = i + 1;
+        move.moveZ = 1.0f;
+        room.OnPacket(archer, Bytes(move));
+        room.Tick();
+    }
+    move.inputSeq += 1;
+    move.moveZ = 0.0f;
+    room.OnPacket(archer, Bytes(move));
+    room.Tick();
+    CHECK(std::fabs(room.PlayerPosition(1).x) < 1.0f);
+    shootAt(0);
+    CHECK(room.Torches().LitMask() == 0b111 && room.Torches().Solved());
+
+    // A swordsman's "arrow" lights nothing, even on a fresh room (aimed at East, in line with its door).
+    rm::GameRoom fresh(game::MapId::DungeonTest2);
+    const rm::Connection swordsman{nullptr, 2, 0};
+    login.classType = game::ClassType::LightningSwordsman;
+    fresh.OnPacket(swordsman, Bytes(login));
+    fire.inputSeq = 1;
+    fire.aimDirection = math::Normalize(game::TorchFlamePosition(fresh.Torches().Spot(2)) -
+                                        (rm::SpawnPoint(0) +
+                                         math::Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f}));
+    fresh.OnPacket(swordsman, Bytes(fire));
+    CHECK(fresh.Torches().LitMask() == 0);
+}
+
+// C2S_FireArrow is validated from the room's own transform: the first enemy on the path takes 50 damage and dies
+// (despawn) once its hp is gone, replays and shots inside the cooldown are dropped, and a swordsman cannot fire
+// arrows at all.
+void TestRoomFireArrowDamagesKillsAndKeepsCooldown()
 {
     rm::GameRoom room;
     const rm::Connection archer{nullptr, 1, 0}; // no session: the room's sends are skipped, its state is checked
@@ -173,36 +260,125 @@ void TestRoomFireArrowKillsAndKeepsCooldown()
     room.OnPacket(swordsman, Bytes(fire));
     CHECK(room.Enemies().AliveCount() == alive);
 
-    // The archer's shot kills the enemy it was aimed at.
+    // The archer's shot takes kDamage off the enemy it was aimed at (killing it outright if its hp is no more than
+    // that: the expectations follow the archetype table, so balance edits there do not break this test).
     const std::uint32_t firstId = first->entityId;
+    const std::uint16_t firstMaxHp = first->Type().maxHp;
+    const bool oneShot = firstMaxHp <= game::FrostArcherTuning::kDamage;
+    const std::uint16_t hpAfterOne =
+        oneShot ? std::uint16_t{0} : static_cast<std::uint16_t>(firstMaxHp - game::FrostArcherTuning::kDamage);
+    const std::uint32_t aliveAfterOne = oneShot ? alive - 1 : alive;
     room.OnPacket(archer, Bytes(fire));
-    CHECK(room.Enemies().AliveCount() == alive - 1);
-    CHECK(!room.Enemies().Find(firstId)->IsAlive());
+    CHECK(first->IsAlive() == !oneShot && first->hp == hpAfterOne);
+    CHECK(room.Enemies().AliveCount() == aliveAfterOne);
 
     // Replaying sequence 1, or a new shot before the cooldown, does nothing.
+    room.OnPacket(archer, Bytes(fire));
+    fire.inputSeq = 2;
+    room.OnPacket(archer, Bytes(fire));
+    CHECK(first->hp == hpAfterOne && room.Enemies().AliveCount() == aliveAfterOne);
+
+    // After each cooldown the next shot is accepted; enough of them kill. Enemies move while the room ticks, so
+    // every shot aims again.
+    const auto shootUntilDead = [&](std::uint32_t targetId) {
+        std::uint32_t shots = 0;
+        for (const en::Enemy* target = room.Enemies().Find(targetId); target != nullptr && target->IsAlive() &&
+                                                                       shots < 20;
+             ++shots)
+        {
+            for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
+            {
+                room.Tick();
+            }
+            fire.aimDirection = aimAt(*target);
+            room.OnPacket(archer, Bytes(fire));
+            ++fire.inputSeq;
+        }
+        return shots;
+    };
+    const std::uint32_t firstShots = shootUntilDead(firstId);
+    CHECK(!room.Enemies().Find(firstId)->IsAlive());
+    CHECK(firstShots + 1 == static_cast<std::uint32_t>((firstMaxHp + game::FrostArcherTuning::kDamage - 1) /
+                                                       game::FrostArcherTuning::kDamage));
+    CHECK(room.Enemies().AliveCount() == alive - 1);
+
     const en::Enemy* second = FirstAliveEnemy(room);
     CHECK(second != nullptr);
     if (second == nullptr)
     {
         return;
     }
-    fire.aimDirection = aimAt(*second);
-    room.OnPacket(archer, Bytes(fire));
-    fire.inputSeq = 2;
-    room.OnPacket(archer, Bytes(fire));
-    CHECK(room.Enemies().AliveCount() == alive - 1);
-
-    // After the cooldown the next shot is accepted. Enemies move while the room ticks, so aim again.
-    for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
-    {
-        room.Tick();
-    }
-    second = FirstAliveEnemy(room);
-    fire.aimDirection = aimAt(*second);
     const std::uint32_t secondId = second->entityId;
-    room.OnPacket(archer, Bytes(fire));
+    (void)shootUntilDead(secondId);
     CHECK(!room.Enemies().Find(secondId)->IsAlive());
     CHECK(room.Enemies().AliveCount() == alive - 2);
+
+    // Both kills are credited to the archer (player 1) by the room itself; the swordsman (player 2) has none.
+    CHECK(room.KillCount(1) == 2 && room.KillCount(2) == 0);
+
+    // Kill reports: accepted once, only from the player the room credited, and they never change the count.
+    auto report = net::MakePacket<net::C2S_KillReport>();
+    report.enemyId = firstId;
+    report.clientKillCount = 1;
+    room.OnPacket(swordsman, Bytes(report)); // not the swordsman's kill
+    room.OnPacket(archer, Bytes(report));
+    room.OnPacket(archer, Bytes(report)); // duplicate
+    report.enemyId = game::MakeEnemyId(999);
+    room.OnPacket(archer, Bytes(report)); // invented kill
+    CHECK(room.ConfirmedKillReports(1) == 1 && room.ConfirmedKillReports(2) == 0);
+    CHECK(room.KillCount(1) == 2);
+}
+
+// A player who runs west toward the Ranged spawn at (-24, 0, 0) and stands: the Ranged closes to its 8 m range and
+// shoots a bolt every 3 s; they fly through the room, land on the standing player, and cost no hp (attackDamage 0).
+void TestRoomRangedBoltsLandWithoutDamage()
+{
+    rm::GameRoom room;
+    const rm::Connection archer{nullptr, 1, 0}; // no session: the room's sends are skipped, its state is checked
+    auto login = net::MakePacket<net::C2S_Login>();
+    std::memcpy(login.nickname, "bot", 3);
+    login.classType = game::ClassType::FrostArcher;
+    room.OnPacket(archer, Bytes(login));
+    CHECK(room.PlayerCount() == 1 && room.PlayerHp(1) == game::PlayerTuning::kMaxHp);
+
+    // Run west (yaw -90 degrees faces -X) for 3 s: from (5, 0, 0) to about x = -13, away from the boss at z = +36.
+    auto move = net::MakePacket<net::C2S_MoveInput>();
+    move.yaw = -math::kPi / 2.0f;
+    move.buttons = net::kMoveButtonSprint;
+    for (std::uint32_t i = 0; i < 3 * game::kTickRateHz; ++i)
+    {
+        move.inputSeq = i + 1;
+        move.moveZ = room.PlayerPosition(1).x > -13.0f ? 1.0f : 0.0f;
+        room.OnPacket(archer, Bytes(move));
+        room.Tick();
+    }
+    move.inputSeq += 1;
+    move.moveZ = 0.0f;
+    room.OnPacket(archer, Bytes(move));
+
+    // Stand for 10 s, watching the bolts in flight.
+    std::uint32_t seenInFlight = 0;
+    std::uint32_t seenLanded = 0;
+    for (std::uint32_t i = 0; i < 10 * game::kTickRateHz; ++i)
+    {
+        room.Tick();
+        for (const game::Projectile& bolt : room.Enemies().Bolts())
+        {
+            seenInFlight += bolt.active && !bolt.stopped ? 1u : 0u;
+            seenLanded += bolt.active && bolt.stopped && bolt.end == game::ProjectileEnd::Hit ? 1u : 0u;
+        }
+    }
+    std::uint32_t shots = 0;
+    for (const en::Enemy& e : room.Enemies().Slots())
+    {
+        if (e.archetype == game::EnemyArchetypeId::Ranged)
+        {
+            shots += e.boltSequence;
+        }
+    }
+    CHECK(shots >= 3);                 // at least one Ranged in range, a bolt every 3 s
+    CHECK(seenInFlight > 0 && seenLanded > 0);
+    CHECK(room.PlayerHp(1) == game::PlayerTuning::kMaxHp); // landed, but no damage yet
 }
 
 void TestMpmcQueueDeliversEverythingOnce()
@@ -477,7 +653,7 @@ void TestThreeBotsLoginMoveLogout()
 
     // --- enemies ---------------------------------------------------------
     // A joining player is sent every living enemy, then receives their state at 30 Hz.
-    for (std::size_t i = 0; i < game::kEnemySpawns.size(); ++i)
+    for (std::size_t i = 0; i < game::maps::kTestEnemySpawns.size(); ++i)
     {
         const auto spawn = WaitFor<net::S2C_EnemySpawn>(bots, 2, [](const net::S2C_EnemySpawn& s) {
             return game::IsEnemyId(s.enemyId) && game::IsValidArchetype(static_cast<std::uint8_t>(s.archetype));
@@ -600,8 +776,11 @@ int main()
     const test::TestCase tests[] = {
         {"IntegrateMovesForwardAndClamps", TestIntegrateMovesForwardAndClamps},
         {"IntegrateJumpsAgainstGravity", TestIntegrateJumpsAgainstGravity},
+        {"DungeonRoomHasNoEnemiesAndWallsBlock", TestDungeonRoomHasNoEnemiesAndWallsBlock},
         {"RoomEnemiesAreArrowTargets", TestRoomEnemiesAreArrowTargets},
-        {"RoomFireArrowKillsAndKeepsCooldown", TestRoomFireArrowKillsAndKeepsCooldown},
+        {"RoomFireArrowDamagesKillsAndKeepsCooldown", TestRoomFireArrowDamagesKillsAndKeepsCooldown},
+        {"RoomArrowsLightDungeonTorches", TestRoomArrowsLightDungeonTorches},
+        {"RoomRangedBoltsLandWithoutDamage", TestRoomRangedBoltsLandWithoutDamage},
         {"MpmcQueueDeliversEverythingOnce", TestMpmcQueueDeliversEverythingOnce},
         {"ThreeBotsLoginMoveLogout", TestThreeBotsLoginMoveLogout},
         {"DoubleRegistrationOnOneComputer", TestDoubleRegistrationOnOneComputer},

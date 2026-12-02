@@ -46,6 +46,17 @@ struct Projectile
     math::Vec3 previousPosition{}; // position one tick ago, for render interpolation
 };
 
+// An arrow whose flight ended at its validated hit during one Tick: where it struck and which way it flew.
+// Presentation hooks on this moment (the client's hit spark), not on the hit packet, so the effect plays when the
+// arrow visibly arrives rather than when the hit was decided.
+struct ProjectileImpact
+{
+    std::uint32_t ownerId = 0;
+    std::uint32_t sequence = 0;
+    math::Vec3 position{};
+    math::Vec3 direction{}; // unit, the flight direction
+};
+
 // Distance along `direction` (unit) from `origin` to the ground plane y = 0. A shot that never descends, or starts
 // below the ground, returns `maxDistance`.
 [[nodiscard]] float DistanceToGround(const math::Vec3& origin, const math::Vec3& direction, float maxDistance) noexcept;
@@ -66,7 +77,10 @@ public:
     bool SetImpact(std::uint32_t ownerId, std::uint32_t sequence, float distance) noexcept;
 
     // Advances every flight by `dt` seconds.
-    void Tick(float dt) noexcept;
+    void Tick(float dt) noexcept { (void)Tick(dt, {}); }
+    // Same, and writes each flight that ended at a Hit on this tick to `impacts` (those past its size are not
+    // reported). Returns how many were written.
+    std::size_t Tick(float dt, std::span<ProjectileImpact> impacts) noexcept;
 
     [[nodiscard]] Projectile* Find(std::uint32_t ownerId, std::uint32_t sequence) noexcept;
     [[nodiscard]] std::span<const Projectile> Slots() const noexcept { return m_slots; }

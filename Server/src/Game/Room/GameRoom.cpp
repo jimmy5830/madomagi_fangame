@@ -7,6 +7,7 @@
 
 #include <WS2tcpip.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -58,6 +59,29 @@ float SanitizeInput(float value, float lo, float hi) noexcept
     return spawn;
 }
 
+[[nodiscard]] ::net::S2C_EnemyBoltFire MakeBoltFire(const game::enemy::EnemyEvent& event, std::uint32_t tick) noexcept
+{
+    auto fire = ::net::MakePacket<::net::S2C_EnemyBoltFire>();
+    fire.enemyId = event.enemyId;
+    fire.sequence = event.sequence;
+    fire.serverTick = tick;
+    fire.origin = event.position;
+    fire.direction = event.direction;
+    return fire;
+}
+
+[[nodiscard]] ::net::S2C_EnemyBoltHit MakeBoltHit(const game::enemy::EnemyEvent& event) noexcept
+{
+    auto hit = ::net::MakePacket<::net::S2C_EnemyBoltHit>();
+    hit.enemyId = event.enemyId;
+    hit.sequence = event.sequence;
+    hit.playerId = event.targetId;
+    hit.damage = event.damage;
+    hit.impactPosition = event.position;
+    hit.distance = event.distance;
+    return hit;
+}
+
 void FormatIPv4(std::uint32_t ipNetworkOrder, char (&out)[16]) noexcept
 {
     if (inet_ntop(AF_INET, &ipNetworkOrder, out, sizeof(out)) == nullptr)
@@ -71,7 +95,8 @@ void FormatIPv4(std::uint32_t ipNetworkOrder, char (&out)[16]) noexcept
 // ---------------------------------------------------------------------------
 // Pure movement
 // ---------------------------------------------------------------------------
-void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, bool sprint, bool jump, float dt) noexcept
+void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, bool sprint, bool jump, float dt,
+               std::span<const game::WallBox> walls) noexcept
 {
     constexpr float kEdge = game::MovementTuning::kArenaHalfExtent;
 
@@ -96,6 +121,7 @@ void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, bool sprint, 
     const math::Vec3 planar = direction * speed;
     k.position.x = math::Clamp(k.position.x + planar.x * dt, -kEdge, kEdge);
     k.position.z = math::Clamp(k.position.z + planar.z * dt, -kEdge, kEdge);
+    k.position = game::ResolveWalls(k.position, game::CharacterBounds::kRadius, walls);
     game::StepVertical(k.position.y, k.velocity.y, jump, dt); // same step the client predicts with
     k.velocity.x = planar.x;
     k.velocity.z = planar.z;
@@ -111,15 +137,16 @@ math::Vec3 SpawnPoint(std::uint32_t slot) noexcept
 // ---------------------------------------------------------------------------
 // Construction / broadcast
 // ---------------------------------------------------------------------------
-GameRoom::GameRoom()
+GameRoom::GameRoom(game::MapId map) : m_map(game::IsValidMap(static_cast<std::uint8_t>(map)) ? map : game::kDefaultMap)
 {
-    for (const game::EnemySpawn& spawn : game::kEnemySpawns)
+    for (const game::EnemySpawn& spawn : game::GetMap(m_map).enemySpawns)
     {
         if (m_enemies.Spawn(spawn.archetype, spawn.position, spawn.yaw) == nullptr)
         {
             std::printf("[Room] WARNING: enemy pool full, spawn table entry skipped\n");
         }
     }
+    m_torches.Load(game::GetMap(m_map).torches);
 }
 
 template <::net::Packet T>
@@ -287,6 +314,9 @@ void GameRoom::OnPacket(const Connection& conn, std::span<const std::byte> packe
     case ::net::PacketId::C2S_FireArrow:
         HandleFireArrow(conn, packet);
         break;
+    case ::net::PacketId::C2S_KillReport:
+        HandleKillReport(conn, packet);
+        break;
     default:
         break; // sword slashes arrive in a later step
     }
@@ -349,6 +379,14 @@ void GameRoom::HandleLogin(const Connection& conn, std::span<const std::byte> pa
         {
             SendTo(conn, MakeEnemySpawn(e));
         }
+    }
+    // Nor the torches lit before it came: the puzzle state, as a hit-less S2C_TorchLit.
+    if (m_torches.TorchCount() > 0)
+    {
+        auto state = ::net::MakePacket<::net::S2C_TorchLit>();
+        state.torchIndex = ::net::kNoTorch;
+        state.litMask = m_torches.LitMask();
+        SendTo(conn, state);
     }
 
     if (PlayerCount() == 2)
@@ -432,23 +470,125 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
     // The muzzle comes from the room's own position for this player, never from the packet.
     std::array<combat::TargetView, kMaxTargets> targets{};
     const std::size_t count = CollectTargets(targets);
-    const auto hit = combat::ValidateArrow(player->playerId, player->kin.position, fire.aimDirection,
-                                           std::span(targets.data(), count));
+    // The map's walls stop the arrow: nothing beyond the first one it meets is struck.
+    const auto wall = combat::ValidateArrowWalls(player->kin.position, fire.aimDirection, game::GetMap(m_map).walls);
+    auto hit = combat::ValidateArrow(player->playerId, player->kin.position, fire.aimDirection,
+                                     std::span(targets.data(), count));
+    if (hit && !combat::BeforeWall(hit->timeOfImpact, wall))
+    {
+        hit.reset();
+    }
+
+    // Puzzle torches are on the same path: one struck before any entity (and any wall) stops the arrow and is lit.
+    std::array<collision::Capsule, game::TorchPuzzle::kMaxTorches> torchVolumes{};
+    const std::size_t torchCount = m_torches.CollectHitVolumes(torchVolumes);
+    const auto torch = combat::ValidateArrowStatic(player->kin.position, fire.aimDirection,
+                                                   std::span(torchVolumes.data(), torchCount));
+    if (torch && combat::BeforeWall(torch->timeOfImpact, wall) && (!hit || torch->timeOfImpact < hit->timeOfImpact))
+    {
+        auto lit = ::net::MakePacket<::net::S2C_TorchLit>();
+        lit.shooterId = player->playerId;
+        lit.inputSeq = fire.inputSeq;
+        lit.torchIndex = static_cast<std::uint8_t>(torch->index);
+        lit.newlyLit = m_torches.Light(torch->index) ? 1 : 0;
+        lit.litMask = m_torches.LitMask();
+        lit.impactPosition = torch->impactPosition;
+        lit.timeOfImpact = torch->timeOfImpact;
+        Broadcast(lit);
+        if (lit.newlyLit != 0)
+        {
+            std::printf("[Room] player %u lit torch %u (%zu/%zu)%s\n", player->playerId,
+                        static_cast<unsigned>(torch->index), m_torches.LitCount(), m_torches.TorchCount(),
+                        m_torches.Solved() ? ": puzzle solved, the stair is open" : "");
+        }
+        return;
+    }
     if (!hit)
     {
         return; // a miss needs no packet: every client already shows its own predicted arrow flying on
     }
 
-    constexpr std::uint16_t kDamage = game::FrostArcherTuning::kAppliedDamage;
+    // 50 on a body, 100 on an exposed weak point (the boss's red orb after a laser).
+    const std::uint16_t damage =
+        hit->weakPoint ? game::FrostArcherTuning::kWeakPointDamage : game::FrostArcherTuning::kDamage;
     auto result = ::net::MakePacket<::net::S2C_ArrowHit>();
     result.shooterId = player->playerId;
     result.inputSeq = fire.inputSeq;
     result.targetId = hit->targetId;
-    result.damage = kDamage;
+    result.damage = damage;
     result.impactPosition = hit->impactPosition;
     result.timeOfImpact = hit->timeOfImpact;
+    result.weakPoint = hit->weakPoint ? 1 : 0;
     Broadcast(result);         // first the hit (the shooter stops its arrow at the impact) ...
-    ApplyDamage(hit->targetId, kDamage); // ... then S2C_EnemyDespawn if it was a kill
+    if (ApplyDamage(hit->targetId, damage) == game::enemy::DamageResult::Killed) // ... then S2C_EnemyDespawn
+    {
+        player->kills.Credit(hit->targetId);
+    }
+}
+
+void GameRoom::HandleKillReport(const Connection& conn, std::span<const std::byte> packet)
+{
+    RoomPlayer* player = FindPlayer(conn);
+    ::net::C2S_KillReport report{};
+    if (player == nullptr || !ReadPacket(packet, report))
+    {
+        return;
+    }
+
+    if (!player->kills.Confirm(report.enemyId))
+    {
+        std::printf("[Room] player %u kill report for enemy %08X rejected "
+                    "(not credited to this player, or already reported)\n",
+                    player->playerId, report.enemyId);
+    }
+    else if (report.clientKillCount != player->kills.Kills())
+    {
+        std::printf("[Room] player %u kill count differs: client %u, room %u (room wins)\n", player->playerId,
+                    report.clientKillCount, player->kills.Kills());
+    }
+
+    auto count = ::net::MakePacket<::net::S2C_KillCount>();
+    count.playerId = player->playerId;
+    count.killCount = player->kills.Kills();
+    SendTo(conn, count);
+}
+
+std::uint32_t GameRoom::KillCount(std::uint32_t playerId) const noexcept
+{
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active && player.playerId == playerId)
+        {
+            return player.kills.Kills();
+        }
+    }
+    return 0;
+}
+
+std::uint32_t GameRoom::ConfirmedKillReports(std::uint32_t playerId) const noexcept
+{
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active && player.playerId == playerId)
+        {
+            return player.kills.Confirmed();
+        }
+    }
+    return 0;
+}
+
+std::uint16_t GameRoom::PlayerHp(std::uint32_t playerId) const noexcept
+{
+    const auto player =
+        std::ranges::find_if(m_players, [playerId](const RoomPlayer& p) { return p.active && p.playerId == playerId; });
+    return player != m_players.end() ? player->hp : std::uint16_t{0};
+}
+
+math::Vec3 GameRoom::PlayerPosition(std::uint32_t playerId) const noexcept
+{
+    const auto player =
+        std::ranges::find_if(m_players, [playerId](const RoomPlayer& p) { return p.active && p.playerId == playerId; });
+    return player != m_players.end() ? player->kin.position : math::Vec3{};
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +616,7 @@ void GameRoom::Tick()
         const float moveZ = fresh ? player.inputZ : 0.0f;
         const float yaw = fresh ? player.inputYaw : player.kin.yaw;
         const bool sprint = fresh && player.inputSprint;
-        Integrate(player.kin, moveX, moveZ, yaw, sprint, player.jumpRequested, dt);
+        Integrate(player.kin, moveX, moveZ, yaw, sprint, player.jumpRequested, dt, game::GetMap(m_map).walls);
         player.jumpRequested = false; // consumed: a press off the ground is dropped, not buffered
 
         if (fresh)
@@ -529,6 +669,9 @@ void GameRoom::Tick()
         state.yaw = e.yaw;
         state.hp = e.hp;
         state.state = e.state;
+        state.attackPhase = e.attackPhase;
+        state.attackPhaseTicks = game::enemy::AttackPhaseTicks(e, m_tickIndex);
+        state.aimPoint = e.aimPoint;
         Broadcast(state);
     }
 }
@@ -542,13 +685,13 @@ void GameRoom::TickEnemies(float dt)
     std::size_t playerCount = 0;
     for (const RoomPlayer& player : m_players)
     {
-        if (player.active)
+        if (player.active && player.hp > 0) // a downed player is no longer a target
         {
             players[playerCount++] = {player.playerId, player.kin.position};
         }
     }
 
-    std::array<game::enemy::EnemyEvent, game::enemy::kMaxEnemies> events{};
+    std::array<game::enemy::EnemyEvent, game::enemy::kMaxEventsPerTick> events{};
     const game::enemy::EnemyTickContext ctx{std::span(players.data(), playerCount), m_tickIndex, dt};
     const std::size_t eventCount = m_enemies.Tick(ctx, events);
 
@@ -564,7 +707,18 @@ void GameRoom::TickEnemies(float dt)
             }
             break;
         case game::enemy::EnemyEvent::Kind::Attack:
-            break; // players have no hp yet; applied once player health and S2C hit packets exist
+            (void)ApplyDamage(event.targetId, event.damage, event.enemyId); // broadcasts S2C_PlayerHit
+            break;
+        case game::enemy::EnemyEvent::Kind::BoltFired:
+            Broadcast(MakeBoltFire(event, m_tickIndex));
+            break;
+        case game::enemy::EnemyEvent::Kind::BoltHit:
+            Broadcast(MakeBoltHit(event)); // first where the ball stopped ...
+            if (event.damage > 0)          // ... then the damage, if this kind's bolts deal any yet
+            {
+                (void)ApplyDamage(event.targetId, event.damage, event.enemyId);
+            }
+            break;
         }
     }
 }
@@ -582,11 +736,24 @@ std::size_t GameRoom::CollectTargets(std::span<combat::TargetView> out) const no
     return count + m_enemies.CollectTargets(out.subspan(count));
 }
 
-game::enemy::DamageResult GameRoom::ApplyDamage(std::uint32_t entityId, std::uint16_t damage)
+game::enemy::DamageResult GameRoom::ApplyDamage(std::uint32_t entityId, std::uint16_t damage, std::uint32_t attackerId)
 {
     if (!game::IsEnemyId(entityId))
     {
-        return game::enemy::DamageResult::Ignored;
+        const auto player = std::ranges::find_if(
+            m_players, [entityId](const RoomPlayer& p) { return p.active && p.playerId == entityId; });
+        if (player == m_players.end() || player->hp == 0)
+        {
+            return game::enemy::DamageResult::Ignored;
+        }
+        player->hp = static_cast<std::uint16_t>(damage < player->hp ? player->hp - damage : 0);
+        auto hit = ::net::MakePacket<::net::S2C_PlayerHit>();
+        hit.playerId = entityId;
+        hit.attackerId = attackerId;
+        hit.damage = damage;
+        hit.hp = player->hp;
+        Broadcast(hit);
+        return player->hp == 0 ? game::enemy::DamageResult::Killed : game::enemy::DamageResult::Damaged;
     }
     const game::enemy::DamageResult result = m_enemies.ApplyDamage(entityId, damage, m_tickIndex);
     if (result == game::enemy::DamageResult::Killed)

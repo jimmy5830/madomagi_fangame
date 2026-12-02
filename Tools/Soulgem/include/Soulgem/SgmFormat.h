@@ -43,9 +43,9 @@ namespace soulgem
 
 inline constexpr std::uint32_t kSgmMagic = 0x4D454753; // "SGEM" read as little-endian u32
 inline constexpr std::uint16_t kSgmVersionMajor = 2;   // v2: skinning + clips (v1 static meshes are not readable)
-inline constexpr std::uint16_t kSgmVersionMinor = 1;   // bumped on additive changes readers may ignore (1: bindHead)
+inline constexpr std::uint16_t kSgmVersionMinor = 2;   // bumped on additive changes (1: bindHead, 2: emissive)
 inline constexpr std::uint32_t kSgmSectionAlignment = 16;
-inline constexpr std::uint32_t kSgmMaxNameLength = 40;     // mesh material names
+inline constexpr std::uint32_t kSgmMaxNameLength = 36;     // mesh material names (40 before v2.2, see SgmSubmesh)
 inline constexpr std::uint32_t kSgmMaxBoneNameLength = 32; // bone and clip names
 inline constexpr std::uint32_t kSgmMaxBones = 256;         // u8 joint indices; also the GPU palette size
 inline constexpr std::uint32_t kSgmClipSampleRate = 30;    // fixed key rate, frames per second
@@ -99,8 +99,12 @@ struct SgmSubmesh
 {
     std::uint32_t indexStart;
     std::uint32_t indexCount;
-    float baseColor[4];           // linear RGBA from the material's Principled BSDF
+    float baseColor[4];           // linear RGBA from the material's Principled BSDF (or Emission color)
     char name[kSgmMaxNameLength]; // material name, UTF-8, NUL-padded
+    // v2.2: 0 = lit, 1 = unlit (self-illuminated, e.g. glowing sky rings). Before v2.2 these 4 bytes were the
+    // tail of a 40-byte name, so older files still read their (first 36 bytes of) name unchanged; read this field
+    // through SgmView::SubmeshEmissive, which returns 0 for those files.
+    float emissive;
 };
 
 struct SgmBone

@@ -50,10 +50,64 @@ std::optional<ArrowHit> ValidateArrow(std::uint32_t shooterId, const Vec3& shoot
         }
 
         collision::SweepHit hit{};
+        if (target.hasWeakPoint &&
+            collision::SweptSphereVsCapsule(path, FrostArcherTuning::kArrowRadius, target.weakPoint, hit) &&
+            (!best || hit.t < best->timeOfImpact))
+        {
+            best = ArrowHit{target.entityId, hit.t, hit.position, true};
+        }
         if (collision::SweptSphereVsCapsule(path, FrostArcherTuning::kArrowRadius, target.bounds, hit) &&
             (!best || hit.t < best->timeOfImpact))
         {
-            best = ArrowHit{target.entityId, hit.t, hit.position};
+            best = ArrowHit{target.entityId, hit.t, hit.position, false};
+        }
+    }
+    return best;
+}
+
+std::optional<StaticArrowHit> ValidateArrowStatic(const Vec3& shooterFeet, const Vec3& aimDirection,
+                                                  std::span<const collision::Capsule> volumes) noexcept
+{
+    const Vec3 dir = math::Normalize(aimDirection);
+    if (math::LengthSq(dir) < 0.5f)
+    {
+        return std::nullopt;
+    }
+    const Vec3 muzzle = shooterFeet + Vec3{0.0f, CharacterBounds::kAttackHeight, 0.0f};
+    const collision::Segment path{muzzle, muzzle + dir * FrostArcherTuning::kMaxRange};
+
+    std::optional<StaticArrowHit> best;
+    for (std::size_t i = 0; i < volumes.size(); ++i)
+    {
+        collision::SweepHit hit{};
+        if (collision::SweptSphereVsCapsule(path, FrostArcherTuning::kArrowRadius, volumes[i], hit) &&
+            (!best || hit.t < best->timeOfImpact))
+        {
+            best = StaticArrowHit{i, hit.t, hit.position};
+        }
+    }
+    return best;
+}
+
+std::optional<StaticArrowHit> ValidateArrowWalls(const Vec3& shooterFeet, const Vec3& aimDirection,
+                                                 std::span<const game::WallBox> walls) noexcept
+{
+    const Vec3 dir = math::Normalize(aimDirection);
+    if (math::LengthSq(dir) < 0.5f)
+    {
+        return std::nullopt;
+    }
+    const Vec3 muzzle = shooterFeet + Vec3{0.0f, CharacterBounds::kAttackHeight, 0.0f};
+    const collision::Segment path{muzzle, muzzle + dir * FrostArcherTuning::kMaxRange};
+
+    std::optional<StaticArrowHit> best;
+    for (std::size_t i = 0; i < walls.size(); ++i)
+    {
+        collision::SweepHit hit{};
+        if (collision::SweptSphereVsAabb(path, FrostArcherTuning::kArrowRadius, walls[i].min, walls[i].max, hit) &&
+            (!best || hit.t < best->timeOfImpact))
+        {
+            best = StaticArrowHit{i, hit.t, hit.position};
         }
     }
     return best;

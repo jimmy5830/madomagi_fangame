@@ -35,6 +35,55 @@ struct BowGeometry
     static constexpr DirectX::XMFLOAT4 kStringColor{0.92f, 0.97f, 1.0f, 1.0f};
 };
 
+// How a released arrow is drawn in flight. The nocked arrow keeps its authored size in the hand; once released it
+// grows to kScale over its first kGrowDistance metres (no pop at the bow) so it reads at gameplay camera distances,
+// and drags a glowing frost trail.
+//
+// Size guard: the drawn length must stay within [kMinLength, kMaxLength] (the player is 1.76 m tall; below the
+// minimum a 60 m/s arrow is a flicker, above the maximum it reads as a spear). A scale that breaks the bounds is
+// cancelled: the arrow flies at its authored size (ValidatedFlightScale). The compile-time check below covers the
+// authored numbers; main.cpp repeats it at load time against the cooked Arrow.sgm, whose length may differ.
+struct ArrowFlightLook
+{
+    static constexpr float kScale = 1.8f;
+    static constexpr float kGrowDistance = 2.0f; // m
+    static constexpr float kMinLength = 0.9f;    // m, drawn length
+    static constexpr float kMaxLength = 1.5f;    // m, drawn length
+
+    // Trail: three tapering emissive segments behind the tail, at most kTrailLength long (shorter just after the
+    // release), fading out while a hit arrow lingers at the impact.
+    static constexpr float kTrailLength = 3.2f; // m
+    static constexpr float kTrailSplit[4] = {0.0f, 0.25f, 0.6f, 1.0f}; // segment bounds, fraction of the trail
+    static constexpr float kTrailRadius[3] = {0.020f, 0.013f, 0.007f};
+    static constexpr DirectX::XMFLOAT4 kTrailColor[3] = {
+        {0xE6 / 255.0f, 0xF7 / 255.0f, 1.0f, 1.0f},          // #E6F7FF white-hot next to the arrow
+        {0x8F / 255.0f, 0xD3 / 255.0f, 1.0f, 1.0f},          // #8FD3FF
+        {0x3F / 255.0f, 0xA9 / 255.0f, 1.0f, 1.0f}};         // #3FA9FF
+};
+
+// `requested` when an arrow of authored length `meshLength` stays within the ArrowFlightLook bounds at that scale,
+// otherwise 1 (the enlargement is cancelled).
+[[nodiscard]] constexpr float ValidatedFlightScale(float meshLength, float requested) noexcept
+{
+    const float drawn = meshLength * requested;
+    return requested > 0.0f && drawn >= ArrowFlightLook::kMinLength && drawn <= ArrowFlightLook::kMaxLength
+               ? requested
+               : 1.0f;
+}
+static_assert(ValidatedFlightScale(BowGeometry::kArrowLength, ArrowFlightLook::kScale) == ArrowFlightLook::kScale,
+              "ArrowFlightLook::kScale makes the flying arrow too big or too small (see kMinLength / kMaxLength)");
+static_assert(ValidatedFlightScale(BowGeometry::kArrowLength, 4.0f) == 1.0f &&
+                  ValidatedFlightScale(BowGeometry::kArrowLength, 1.1f) == 1.0f,
+              "the size guard must cancel a spear-sized or barely-enlarged arrow");
+
+// Scale to draw a flying arrow with after `travelled` metres: from 1 at the bow up to `flightScale`.
+[[nodiscard]] float FlightArrowScale(float travelled, float flightScale) noexcept;
+
+// Appends the trail of one flying arrow. `centre` is the drawn shaft centre (interpolated), `direction` unit,
+// `travelled` the distance flown, `drawnLength` the drawn arrow length, `fade` 1..0 (a lingering hit fades it).
+void AppendArrowTrail(DirectX::FXMVECTOR centre, DirectX::FXMVECTOR direction, float travelled, float drawnLength,
+                      float fade, std::span<renderer::Beam> out, std::size_t& count) noexcept;
+
 class BowRig
 {
 public:

@@ -5,10 +5,12 @@
 
 #include <Windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <filesystem>
 
 namespace client::renderer
 {
@@ -69,6 +71,28 @@ inline bool CheckHr(HRESULT hr, const char* expr, const char* file, int line) no
 [[nodiscard]] constexpr UINT64 AlignUp(UINT64 value, UINT64 alignment) noexcept
 {
     return (value + alignment - 1) & ~(alignment - 1);
+}
+
+// Compiles one entry point of an HLSL file at runtime (shaders live next to the exe, so edits need no rebuild).
+// Compiler errors go to the debugger output.
+[[nodiscard]] inline bool CompileShader(const std::filesystem::path& path, const char* entry, const char* target,
+                                        ComPtr<ID3DBlob>& out)
+{
+    UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#if defined(_DEBUG)
+    flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION; // readable in PIX / RenderDoc
+#else
+    flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+    ComPtr<ID3DBlob> errors;
+    const HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
+                                          flags, 0, &out, &errors);
+    if (errors)
+    {
+        OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+    }
+    return RENDERER_CHECK(hr);
 }
 
 } // namespace client::renderer

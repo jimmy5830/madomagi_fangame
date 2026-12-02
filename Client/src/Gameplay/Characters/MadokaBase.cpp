@@ -7,7 +7,7 @@ namespace client::gameplay
 
 const LocomotionClips& MadokaBase::Locomotion() const noexcept
 {
-    // Speeds match Tools/Soulgem/Assets/kaname-madoka/author_locomotion.py and the gameplay speeds:
+    // Speeds match Tools/Soulgem/Assets/Player/kaname-madoka/author_locomotion.py and the gameplay speeds:
     //   M_Walk: stride at the cook scale -> MovementTuning::kWalkSpeed (default movement)
     //   M_Run:  RUN_SPEED                -> MovementTuning::kMoveSpeed (Left Shift)
     static constexpr LocomotionClips kClips{

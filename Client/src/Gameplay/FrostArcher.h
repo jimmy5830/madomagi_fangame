@@ -34,7 +34,7 @@ enum class BowState : std::uint8_t
 class FrostArcher final : public PlayerClass
 {
 public:
-    // Clip lengths of M_BowDraw / M_BowRelease (kaname-madoka/author_bow.py) and the blend back to locomotion.
+    // Clip lengths of M_BowDraw / M_BowRelease (Player/kaname-madoka/author_bow.py) and the blend back to locomotion.
     static constexpr float kDrawSeconds = 0.4f;
     static constexpr float kReleaseSeconds = 0.2f;
     static constexpr float kRecoverSeconds = 0.2f;

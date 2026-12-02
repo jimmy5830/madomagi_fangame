@@ -33,6 +33,37 @@ XMMATRIX ArrowWorld(FXMVECTOR centre, FXMVECTOR direction) noexcept
     return m;
 }
 
+float FlightArrowScale(float travelled, float flightScale) noexcept
+{
+    const float t = std::clamp(travelled / ArrowFlightLook::kGrowDistance, 0.0f, 1.0f);
+    const float ease = 1.0f - (1.0f - t) * (1.0f - t);
+    return 1.0f + (flightScale - 1.0f) * ease;
+}
+
+void AppendArrowTrail(FXMVECTOR centre, FXMVECTOR direction, float travelled, float drawnLength, float fade,
+                      std::span<renderer::Beam> out, std::size_t& count) noexcept
+{
+    // The trail starts at the tail and never reaches back past where the arrow was released.
+    const float behindTail = travelled - 0.5f * drawnLength;
+    const float length = std::min(behindTail, ArrowFlightLook::kTrailLength) * std::clamp(fade, 0.0f, 1.0f);
+    if (length <= 0.01f)
+    {
+        return;
+    }
+    const XMVECTOR back = XMVectorNegate(direction);
+    const XMVECTOR tail = XMVectorAdd(centre, XMVectorScale(back, 0.5f * drawnLength));
+    for (int s = 0; s < 3 && count < out.size(); ++s)
+    {
+        renderer::Beam beam{};
+        XMStoreFloat3(&beam.a, XMVectorAdd(tail, XMVectorScale(back, length * ArrowFlightLook::kTrailSplit[s])));
+        XMStoreFloat3(&beam.b, XMVectorAdd(tail, XMVectorScale(back, length * ArrowFlightLook::kTrailSplit[s + 1])));
+        beam.radius = ArrowFlightLook::kTrailRadius[s] * (0.4f + 0.6f * fade);
+        beam.color = ArrowFlightLook::kTrailColor[s];
+        beam.emissive = 1.0f;
+        out[count++] = beam;
+    }
+}
+
 bool BowRig::Bind(const animation::Animator& animator, const BowSockets& sockets)
 {
     m_gripBone = sockets.grip.empty() ? -1 : animator.FindBone(sockets.grip);

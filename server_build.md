@@ -65,7 +65,7 @@
 
 **목표:** 모든 플레이어를 Madoka 모델로 표시합니다.
 
-- **에셋 쿠킹:** `Tools/Soulgem/Assets/kaname-madoka/source/Madoka.blend`를 Soulgem으로 `.sgm`으로 변환합니다. 빌드할 때 변환 대상에 넣습니다.
+- **에셋 쿠킹:** `Tools/Soulgem/Assets/Player/kaname-madoka/source/Madoka.blend`를 Soulgem으로 `.sgm`으로 변환합니다. 빌드할 때 변환 대상에 넣습니다.
   - 지금 이 폴더는 **커밋되지 않았습니다.** 원본 위치를 `Assets/Models/`로 맞출지 정해야 합니다.
 - **렌더링:** 모델은 한 번만 불러오고, 플레이어 수만큼 같은 메시를 여러 번 그립니다(인스턴스 드로우).
 - **프로토콜:** `S2C_PlayerSpawn`에 `modelId`(uint8) 필드를 추가하고, 서버가 항상 Madoka 값으로 채웁니다. 클라이언트는 이 값을 보내지 않으므로 서버가 결정권을 가집니다. 나중에 캐릭터 선택을 붙일 때도 쉽게 확장됩니다.

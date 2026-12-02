@@ -60,8 +60,9 @@ bool ProjectilePool::SetImpact(std::uint32_t ownerId, std::uint32_t sequence, fl
     return true;
 }
 
-void ProjectilePool::Tick(float dt) noexcept
+std::size_t ProjectilePool::Tick(float dt, std::span<ProjectileImpact> impacts) noexcept
 {
+    std::size_t impactCount = 0;
     for (Projectile& p : m_slots)
     {
         if (!p.active)
@@ -84,8 +85,13 @@ void ProjectilePool::Tick(float dt) noexcept
             // Every end is drawn on this tick; range and ground ends are removed on the next one, hits linger.
             p.stopped = true;
             p.lingerSeconds = p.end == ProjectileEnd::Hit ? kHitLingerSeconds : 0.0f;
+            if (p.end == ProjectileEnd::Hit && impactCount < impacts.size())
+            {
+                impacts[impactCount++] = {p.ownerId, p.sequence, p.position, p.direction};
+            }
         }
     }
+    return impactCount;
 }
 
 Projectile* ProjectilePool::Find(std::uint32_t ownerId, std::uint32_t sequence) noexcept

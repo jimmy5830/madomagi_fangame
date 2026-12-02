@@ -118,6 +118,21 @@ struct S2C_EnemyState
     float yaw;
     std::uint16_t hp;
     game::EnemyStateId state;
+    // Multi-tick attack in progress (boss laser, Common/Game/BossLaser.h), so clients can play its effect.
+    game::EnemyAttackPhase attackPhase;
+    std::uint16_t attackPhaseTicks; // ticks since the phase began (saturates)
+    Vec3 aimPoint;                  // ground point the laser tracks / strikes
+};
+
+// A player took damage (an enemy attack). Sent to everyone in the room; `hp` is the room's value after it.
+struct S2C_PlayerHit
+{
+    static constexpr PacketId kId = PacketId::S2C_PlayerHit;
+    PacketHeader header;
+    std::uint32_t playerId;
+    std::uint32_t attackerId; // enemy id (game::kEnemyIdFlag)
+    std::uint16_t damage;
+    std::uint16_t hp;
 };
 
 struct S2C_EnemyDespawn
@@ -125,6 +140,32 @@ struct S2C_EnemyDespawn
     static constexpr PacketId kId = PacketId::S2C_EnemyDespawn;
     PacketHeader header;
     std::uint32_t enemyId;
+};
+
+// A ranged enemy fired a bolt (Common/Game/EnemyBolt.h). Its straight flight is a pure function of these fields and
+// EnemyBoltTuning, so clients fly it themselves (fast-forwarded from serverTick); a miss needs no further packet.
+struct S2C_EnemyBoltFire
+{
+    static constexpr PacketId kId = PacketId::S2C_EnemyBoltFire;
+    PacketHeader header;
+    std::uint32_t enemyId;
+    std::uint32_t sequence;   // the enemy's shot number: (enemyId, sequence) names the bolt
+    std::uint32_t serverTick; // the tick it left the muzzle; it starts moving on the next one
+    Vec3 origin;
+    Vec3 direction; // unit
+};
+
+// That bolt struck a player: its flight ends `distance` along the path. Damage, if any, comes as S2C_PlayerHit.
+struct S2C_EnemyBoltHit
+{
+    static constexpr PacketId kId = PacketId::S2C_EnemyBoltHit;
+    PacketHeader header;
+    std::uint32_t enemyId;
+    std::uint32_t sequence;
+    std::uint32_t playerId;
+    std::uint16_t damage; // the archetype's attackDamage (0: the hit is shown but costs no hp)
+    Vec3 impactPosition;
+    float distance;
 };
 
 // ---------------------------------------------------------------------------
@@ -149,6 +190,48 @@ struct S2C_ArrowHit
     std::uint16_t damage;
     Vec3 impactPosition; // spawn point of the GPU frost shard burst
     float timeOfImpact;  // [0, 1] along the kMaxRange path; flight time = timeOfImpact * kMaxRange / kArrowSpeed
+    std::uint8_t weakPoint; // 1: struck the target's exposed weak point (damage = kWeakPointDamage)
+};
+
+// ---------------------------------------------------------------------------
+// Dungeon torch puzzle (game::TorchPuzzle)
+// ---------------------------------------------------------------------------
+inline constexpr std::uint8_t kNoTorch = 0xFF;
+
+// An arrow struck a torch (it stops there; the torch lights if it was cold), or, with torchIndex = kNoTorch and
+// shooterId 0, the room's puzzle state for a player who just joined. litMask always carries every torch's state.
+struct S2C_TorchLit
+{
+    static constexpr PacketId kId = PacketId::S2C_TorchLit;
+    PacketHeader header;
+    std::uint32_t shooterId;
+    std::uint32_t inputSeq;  // the shooter's C2S_FireArrow::inputSeq: which predicted arrow stops at the torch
+    std::uint8_t torchIndex; // MapDefinition::torches index, or kNoTorch (state sync)
+    std::uint8_t newlyLit;   // 1: this arrow lit it (0: it was already burning)
+    std::uint8_t litMask;    // bit i = torch i burns, after this hit
+    Vec3 impactPosition;
+    float timeOfImpact; // [0, 1] along the kMaxRange path, as S2C_ArrowHit
+};
+
+// ---------------------------------------------------------------------------
+// Kill count (game::KillLedger)
+// ---------------------------------------------------------------------------
+// Sent by a client when an enemy its own attack hit is despawned. Informational: the room only accepts it for a
+// kill it credited to this player itself, and answers with the authoritative count either way.
+struct C2S_KillReport
+{
+    static constexpr PacketId kId = PacketId::C2S_KillReport;
+    PacketHeader header;
+    std::uint32_t enemyId;
+    std::uint32_t clientKillCount; // the client's own tally including this kill (logged on mismatch)
+};
+
+struct S2C_KillCount
+{
+    static constexpr PacketId kId = PacketId::S2C_KillCount;
+    PacketHeader header;
+    std::uint32_t playerId;
+    std::uint32_t killCount; // authoritative: kills the room itself validated
 };
 
 // ---------------------------------------------------------------------------
@@ -231,11 +314,17 @@ static_assert(Packet<S2C_PlayerState>);
 static_assert(Packet<S2C_EnemySpawn>);
 static_assert(Packet<S2C_EnemyState>);
 static_assert(Packet<S2C_EnemyDespawn>);
+static_assert(Packet<S2C_PlayerHit>);
+static_assert(Packet<S2C_EnemyBoltFire>);
+static_assert(Packet<S2C_EnemyBoltHit>);
 static_assert(Packet<C2S_FireArrow>);
 static_assert(Packet<S2C_ArrowHit>);
+static_assert(Packet<S2C_TorchLit>);
 static_assert(Packet<C2S_SwordSlash>);
 static_assert(Packet<S2C_SlashHit>);
 static_assert(Packet<S2C_ChainLightning>);
+static_assert(Packet<C2S_KillReport>);
+static_assert(Packet<S2C_KillCount>);
 static_assert(Packet<C2S_Ping>);
 static_assert(Packet<S2C_Pong>);
 

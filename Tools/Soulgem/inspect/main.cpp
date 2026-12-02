@@ -93,12 +93,14 @@ int main(int argc, char** argv)
     std::printf("  bounds    min (%.3f, %.3f, %.3f)  max (%.3f, %.3f, %.3f)\n", h.boundsMin[0], h.boundsMin[1],
                 h.boundsMin[2], h.boundsMax[0], h.boundsMax[1], h.boundsMax[2]);
     std::printf("  submeshes %u\n", h.submeshCount);
-    for (const soulgem::SgmSubmesh& s : view.submeshes)
+    for (std::size_t i = 0; i < view.submeshes.size(); ++i)
     {
+        const soulgem::SgmSubmesh& s = view.submeshes[i];
         std::printf("    [");
         PrintName(s.name);
-        std::printf("] indices %u..%u  color (%.2f, %.2f, %.2f, %.2f)\n", s.indexStart, s.indexStart + s.indexCount,
-                    s.baseColor[0], s.baseColor[1], s.baseColor[2], s.baseColor[3]);
+        std::printf("] indices %u..%u  color (%.2f, %.2f, %.2f, %.2f)  emissive %.2f\n", s.indexStart,
+                    s.indexStart + s.indexCount, s.baseColor[0], s.baseColor[1], s.baseColor[2], s.baseColor[3],
+                    view.SubmeshEmissive(i));
     }
 
     const WindingReport winding = CheckWinding(view);

@@ -24,13 +24,20 @@ void EnemyBase::ApplyState(const net::S2C_EnemyState& state) noexcept
     m_yaw = state.yaw;
     m_hp = state.hp;
     m_state = state.state;
+    // A bad phase byte from the wire is treated as no attack.
+    m_attackPhase = static_cast<std::uint8_t>(state.attackPhase) < static_cast<std::uint8_t>(game::EnemyAttackPhase::Count)
+                        ? state.attackPhase
+                        : game::EnemyAttackPhase::None;
+    m_attackPhaseTicks = state.attackPhaseTicks;
+    m_aimPoint = state.aimPoint;
 }
 
 EnemyAppearance EnemyBase::Appearance() const noexcept
 {
     const game::EnemyArchetype& type = Archetype();
     const float width = 2.0f * type.capsuleRadius;
-    return {{width, type.capsuleHeight, width}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    return {kEnemyModels[static_cast<std::size_t>(m_archetype)], {width, type.capsuleHeight, width},
+            {1.0f, 1.0f, 1.0f, 1.0f}};
 }
 
 } // namespace client::gameplay

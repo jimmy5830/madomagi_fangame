@@ -1,9 +1,12 @@
 #include "Common/Game/EnemyFsm.h"
 
+#include "Common/Game/EnemyBolt.h"
 #include "Common/Game/SimConfig.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <span>
 
 namespace game::enemy
 {
@@ -117,12 +120,111 @@ public:
     }
 };
 
+void EnterAttackPhase(Enemy& enemy, game::EnemyAttackPhase phase, std::uint32_t tick) noexcept
+{
+    enemy.attackPhase = phase;
+    enemy.attackPhaseTick = tick;
+}
+
+// Slides the laser's ground aim point after the target, no faster than `speed` (m/s), and turns the boss to face
+// it. Does nothing to the aim when the target has left the room (the shot carries on where it was).
+void TrackAim(Enemy& enemy, const EnemyTickContext& ctx, float speed) noexcept
+{
+    if (const PlayerView* target = FindPlayer(ctx.players, enemy.targetPlayerId))
+    {
+        constexpr float kEdge = game::MovementTuning::kArenaHalfExtent;
+        const Vec3 goal{target->position.x, 0.0f, target->position.z};
+        const float gap = PlanarDistance(enemy.aimPoint, goal);
+        const float step = std::fmin(speed * ctx.dt, gap);
+        if (gap > math::kEpsilon)
+        {
+            enemy.aimPoint.x = math::Clamp(enemy.aimPoint.x + (goal.x - enemy.aimPoint.x) / gap * step, -kEdge, kEdge);
+            enemy.aimPoint.z = math::Clamp(enemy.aimPoint.z + (goal.z - enemy.aimPoint.z) / gap * step, -kEdge, kEdge);
+        }
+    }
+    FaceToward(enemy, enemy.aimPoint);
+}
+
+// Laser pattern, one tick of a shot already started (BossLaser.h). The boss holds still and is committed:
+// the shot finishes even if the target runs off or leaves the room.
+void StepLaser(Enemy& enemy, const EnemyTickContext& ctx, EnemyEventSink& events) noexcept
+{
+    using Tuning = game::BossLaserTuning;
+    using Phase = game::EnemyAttackPhase;
+    const std::uint32_t elapsed = ctx.tick - enemy.attackPhaseTick;
+    switch (enemy.attackPhase)
+    {
+    case Phase::Charge:
+        // The aim slides after the target, no faster than kTrackSpeed, and the boss turns to follow it.
+        TrackAim(enemy, ctx, Tuning::kTrackSpeed);
+        if (elapsed + 1 >= Tuning::kChargeTicks)
+        {
+            EnterAttackPhase(enemy, Phase::Lock, ctx.tick + 1);
+        }
+        break;
+    case Phase::Lock:
+        if (elapsed + 1 >= Tuning::kLockTicks)
+        {
+            EnterAttackPhase(enemy, Phase::Fire, ctx.tick + 1);
+            enemy.laserVictimCount = 0;
+        }
+        break;
+    case Phase::Fire:
+    {
+        // The live beam crawls after the target at kFireTrackSpeed (the boss turns with it, so the emitter swings
+        // too), then every tick anyone inside it is hit, each player once per shot.
+        TrackAim(enemy, ctx, Tuning::kFireTrackSpeed);
+        const Vec3 emitter = game::LaserEmitter(enemy.position, enemy.yaw);
+        for (const PlayerView& player : ctx.players)
+        {
+            const auto victims = std::span(enemy.laserVictims.data(), enemy.laserVictimCount);
+            if (std::ranges::find(victims, player.playerId) != victims.end() ||
+                enemy.laserVictimCount >= enemy.laserVictims.size() ||
+                !game::LaserHitsPlayer(emitter, enemy.aimPoint, player.position))
+            {
+                continue;
+            }
+            enemy.laserVictims[enemy.laserVictimCount++] = player.playerId;
+            events.Push({EnemyEvent::Kind::Attack, enemy.entityId, player.playerId, enemy.Type().attackDamage});
+        }
+        if (elapsed + 1 >= Tuning::kFireTicks)
+        {
+            EnterAttackPhase(enemy, Phase::Exposed, ctx.tick + 1);
+        }
+        break;
+    }
+    case Phase::Exposed:
+        // The spent orb is the weak point (EnemyPool::CollectTargets): the boss holds still, so it stays where
+        // the players saw the beam leave.
+        if (elapsed + 1 >= Tuning::kExposedTicks)
+        {
+            EnterAttackPhase(enemy, Phase::None, ctx.tick + 1);
+            enemy.nextAttackTick = ctx.tick + 1 + enemy.Type().attackCooldownTicks;
+        }
+        break;
+    case Phase::None:
+    case Phase::Count:
+        break;
+    }
+}
+
 class AttackState final : public EnemyStateBase
 {
 public:
+    void Enter(Enemy& enemy, const EnemyTickContext& ctx) const noexcept override
+    {
+        EnterAttackPhase(enemy, game::EnemyAttackPhase::None, ctx.tick);
+    }
+
     EnemyStateId Update(Enemy& enemy, const EnemyTickContext& ctx, EnemyEventSink& events) const noexcept override
     {
         const game::EnemyArchetype& type = enemy.Type();
+        if (enemy.attackPhase != game::EnemyAttackPhase::None)
+        {
+            StepLaser(enemy, ctx, events); // a shot in progress always runs to its end
+            return EnemyStateId::Attack;
+        }
+
         const PlayerView* target = FindPlayer(ctx.players, enemy.targetPlayerId);
         if (target == nullptr)
         {
@@ -134,10 +236,36 @@ public:
         }
 
         FaceToward(enemy, target->position);
-        if (ctx.tick >= enemy.nextAttackTick)
+        if (ctx.tick < enemy.nextAttackTick)
         {
+            return EnemyStateId::Attack;
+        }
+        switch (type.attackPattern)
+        {
+        case game::EnemyAttackPattern::None:
+            break;
+        case game::EnemyAttackPattern::Strike:
             events.Push({EnemyEvent::Kind::Attack, enemy.entityId, target->playerId, type.attackDamage});
             enemy.nextAttackTick = ctx.tick + type.attackCooldownTicks;
+            break;
+        case game::EnemyAttackPattern::Bolt:
+        {
+            // A straight shot at where the target stands now (not homing); EnemyPool flies it and reports the hit.
+            const Vec3 muzzle = game::BoltMuzzle(enemy.position, enemy.yaw);
+            EnemyEvent shot{EnemyEvent::Kind::BoltFired, enemy.entityId, target->playerId, type.attackDamage};
+            shot.sequence = ++enemy.boltSequence;
+            shot.position = muzzle;
+            shot.direction = math::Normalize(game::BoltAimPoint(target->position) - muzzle);
+            events.Push(shot);
+            enemy.nextAttackTick = ctx.tick + type.attackCooldownTicks;
+            break;
+        }
+        case game::EnemyAttackPattern::Laser:
+            // The charge starts on the target's feet; from the next tick the aim chases it at a limited speed.
+            enemy.aimPoint = {target->position.x, 0.0f, target->position.z};
+            EnterAttackPhase(enemy, game::EnemyAttackPhase::Charge, ctx.tick);
+            StepLaser(enemy, ctx, events);
+            break;
         }
         return EnemyStateId::Attack;
     }
@@ -150,6 +278,7 @@ public:
     {
         enemy.hp = 0;
         enemy.targetPlayerId = 0;
+        enemy.attackPhase = game::EnemyAttackPhase::None; // a shot in progress dies with the boss
     }
 
     EnemyStateId Update(Enemy& enemy, const EnemyTickContext& ctx, EnemyEventSink& events) const noexcept override

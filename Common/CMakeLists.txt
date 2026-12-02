@@ -19,16 +19,30 @@ set(COMMON_SOURCES
     src/Combat/HitValidator.cpp
     # Game
     include/Common/Game/CombatClass.h
+    include/Common/Game/BossLaser.h
     include/Common/Game/EnemyArchetype.h
+    include/Common/Game/EnemyBolt.h
     include/Common/Game/Enemy.h
     include/Common/Game/EnemyFsm.h
     src/Game/EnemyFsm.cpp
     include/Common/Game/EnemyPool.h
     src/Game/EnemyPool.cpp
+    include/Common/Game/KillLedger.h
+    include/Common/Game/Map.h
+    include/Common/Game/MapTypes.h
+    include/Common/Game/Maps/TestMap.h
+    include/Common/Game/Maps/DungeonTest2Layout.h
+    src/Game/Map.cpp
     include/Common/Game/Movement.h
     include/Common/Game/Projectile.h
     src/Game/Projectile.cpp
-    include/Common/Game/SimConfig.h)
+    include/Common/Game/SimConfig.h
+    include/Common/Game/TorchPuzzle.h
+    include/Common/Game/StairClimb.h
+    include/Common/Game/Portal.h
+    src/Game/TorchPuzzle.cpp
+    src/Game/StairClimb.cpp
+    src/Game/Portal.cpp)
 
 add_library(Common STATIC ${COMMON_SOURCES})
 add_library(Project::Common ALIAS Common)

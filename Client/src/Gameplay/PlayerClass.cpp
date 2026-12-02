@@ -147,20 +147,72 @@ ActionPose FrostArcher::Pose() const noexcept
 }
 
 // ----- Lightning Swordsman ------------------------------------------------------
-std::size_t LightningSwordsman::Tick(const AttackContext& ctx, const AttackInput& input, float /*dt*/,
+void LightningSwordsman::Enter(SlashState state) noexcept
+{
+    m_state = state;
+    m_stateSeconds = 0.0f;
+}
+
+std::size_t LightningSwordsman::Tick(const AttackContext& ctx, const AttackInput& input, float dt,
                                      std::span<std::byte> sendBuffer) noexcept
 {
-    if (!input.down || input.cancel || sendBuffer.size() < sizeof(net::C2S_SwordSlash) ||
-        !ConsumeCooldown(ctx.nowMs, game::LightningSwordsmanTuning::kCooldownMs))
+    m_stateSeconds += dt;
+    m_slashQueued = (m_slashQueued || input.pressed || input.down) && input.down && !input.cancel;
+
+    switch (m_state)
     {
+    case SlashState::Idle:
+        if (m_slashQueued && ctx.grounded && ConsumeCooldown(ctx.nowMs, game::LightningSwordsmanTuning::kCooldownMs))
+        {
+            m_slashQueued = false;
+            Enter(SlashState::Windup);
+        }
+        return 0;
+
+    case SlashState::Windup:
+        if (input.cancel)
+        {
+            Enter(SlashState::Idle); // Esc before the blade lands: no hit
+            return 0;
+        }
+        if (m_stateSeconds < kImpactSeconds)
+        {
+            return 0;
+        }
+        break; // the blade comes down: send the slash below
+
+    case SlashState::Strike:
+        if (m_stateSeconds >= kSlashSeconds - kImpactSeconds)
+        {
+            Enter(SlashState::Idle);
+        }
         return 0;
     }
 
+    Enter(SlashState::Strike);
+    if (sendBuffer.size() < sizeof(net::C2S_SwordSlash))
+    {
+        return 0;
+    }
     auto packet = net::MakePacket<net::C2S_SwordSlash>();
     packet.inputSeq = ctx.inputSeq;
     packet.clientTick = ctx.clientTick;
     packet.swingYaw = ctx.yaw;
     return WritePacket(packet, sendBuffer);
+}
+
+MovementLimits LightningSwordsman::Limits() const noexcept
+{
+    if (m_state == SlashState::Idle)
+    {
+        return {};
+    }
+    return {.allowMove = false, .allowRun = false, .allowJump = false, .faceAim = true};
+}
+
+ActionPose LightningSwordsman::Pose() const noexcept
+{
+    return m_state == SlashState::Idle ? ActionPose::None : ActionPose::SwordSlash;
 }
 
 } // namespace client::gameplay

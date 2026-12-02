@@ -6,7 +6,7 @@ bones this armature actually has: IK.Body, IK.Foot.*, IK.Hand.*, IK.Elbow.*, Pel
 The cooker samples the evaluated pose (IK and constraints applied), so keying only the controls is enough.
 
 Run inside Blender with Madoka.blend open (Scripting tab, or the MCP), then save the .blend:
-    exec(open(r"<repo>/Tools/Soulgem/Assets/kaname-madoka/author_locomotion.py").read())
+    exec(open(r"<repo>/Tools/Soulgem/Assets/Player/kaname-madoka/author_locomotion.py").read())
 
 Conventions (Blender space): forward = -Y, up = +Z, the character's left side = +X. Model units (~6.8 tall);
 the cook scales by 0.26 to meters. Walk is authored in place: gameplay moves the character.

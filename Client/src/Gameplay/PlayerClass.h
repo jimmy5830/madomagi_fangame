@@ -29,6 +29,7 @@ struct AttackContext
     math::Vec3 feetPosition;
     math::Vec3 aimDirection; // camera forward, normalized
     float yaw;
+    bool grounded = true; // feet on the ground (not mid-jump)
 };
 
 // Primary-attack button for one fixed tick.
@@ -42,6 +43,7 @@ struct AttackInput
 // What the class's current action allows the character to do this tick.
 struct MovementLimits
 {
+    bool allowMove = true; // false: rooted in place (a whole-body action owns the legs)
     bool allowRun = true;
     bool allowJump = true;
     bool faceAim = false; // turn toward the camera yaw instead of the movement direction
@@ -54,6 +56,7 @@ enum class ActionPose : std::uint8_t
     BowDraw,
     BowHold,
     BowRelease,
+    SwordSlash,
 };
 
 class PlayerClass

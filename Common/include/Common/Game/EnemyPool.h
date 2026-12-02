@@ -6,6 +6,7 @@
 
 #include "Common/Combat/HitValidator.h"
 #include "Common/Game/Enemy.h"
+#include "Common/Game/Projectile.h"
 
 #include <array>
 #include <cstddef>
@@ -16,6 +17,9 @@ namespace game::enemy
 {
 
 inline constexpr std::uint32_t kMaxEnemies = 32;
+inline constexpr std::size_t kMaxBolts = game::ProjectilePool::kCapacity; // ranged enemy bolts in flight per room
+// Room-side event buffer for one Tick: every enemy's FSM event plus a hit for every bolt in flight.
+inline constexpr std::size_t kMaxEventsPerTick = kMaxEnemies + kMaxBolts;
 
 enum class DamageResult : std::uint8_t
 {
@@ -31,8 +35,21 @@ public:
     // archetype is invalid.
     Enemy* Spawn(game::EnemyArchetypeId archetype, const math::Vec3& position, float yaw) noexcept;
 
-    // Runs every active enemy's FSM for one tick. Returns the number of events written to `out`.
+    // Removes every enemy and every bolt in flight (a map unload). The id serial keeps counting, so an id from before
+    // the clear (a kill ledger entry, an arrow in flight) can never name an enemy spawned after it.
+    void Clear() noexcept
+    {
+        m_enemies.fill(Enemy{});
+        m_bolts = game::ProjectilePool{};
+    }
+
+    // One tick: first the bolts already in flight move and are swept against ctx.players (BoltHit), then every
+    // active enemy's FSM runs and the bolts it fired are launched (BoltFired; a shot with no free bolt slot is
+    // dropped without an event). Returns the number of events written to `out` (size it kMaxEventsPerTick).
     std::size_t Tick(const EnemyTickContext& ctx, std::span<EnemyEvent> out) noexcept;
+
+    // Ranged enemy bolts (EnemyBolt.h) in flight, ownerId = enemy id, sequence = its shot number.
+    [[nodiscard]] std::span<const game::Projectile> Bolts() const noexcept { return m_bolts.Slots(); }
 
     DamageResult ApplyDamage(std::uint32_t enemyId, std::uint16_t damage, std::uint32_t tick) noexcept;
 
@@ -45,7 +62,11 @@ public:
     [[nodiscard]] std::uint32_t AliveCount() const noexcept;
 
 private:
+    void StepBolts(const EnemyTickContext& ctx, EnemyEventSink& events) noexcept;
+    [[nodiscard]] std::size_t LaunchBolts(std::span<EnemyEvent> events) noexcept;
+
     std::array<Enemy, kMaxEnemies> m_enemies{};
+    game::ProjectilePool m_bolts;
     std::uint32_t m_nextSerial = 1; // ids are never reused, so a stale id can't hit a newer enemy
 };
 

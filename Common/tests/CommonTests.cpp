@@ -1,16 +1,23 @@
 #include "TestHarness.h"
 
 #include "Common/Collision/Intersect.h"
+#include "Common/Game/BossLaser.h"
 #include "Common/Combat/HitValidator.h"
 #include "Common/Core/LockFreeIndexStack.h"
 #include "Common/Core/SpscRingBuffer.h"
 #include "Common/Game/CombatClass.h"
 #include "Common/Game/EnemyArchetype.h"
+#include "Common/Game/EnemyBolt.h"
 #include "Common/Game/EnemyFsm.h"
 #include "Common/Game/EnemyPool.h"
+#include "Common/Game/KillLedger.h"
+#include "Common/Game/Map.h"
 #include "Common/Game/Movement.h"
 #include "Common/Game/Projectile.h"
 #include "Common/Game/SimConfig.h"
+#include "Common/Game/Portal.h"
+#include "Common/Game/StairClimb.h"
+#include "Common/Game/TorchPuzzle.h"
 #include "Common/Net/Packets.h"
 #include "Common/Net/Protocol.h"
 
@@ -20,6 +27,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -249,6 +257,303 @@ void TestObbVsCapsule()
     CHECK(!collision::ObbVsCapsule(box, game::MakeCharacterCapsule({0.0f, 0.0f, 2.0f}))); // just outside
 }
 
+// ----- Maps ----------------------------------------------------------------
+void TestMapTables()
+{
+    CHECK(game::IsValidMap(static_cast<std::uint8_t>(game::kDefaultMap)));
+    CHECK(!game::IsValidMap(static_cast<std::uint8_t>(game::MapId::Count)));
+    CHECK(std::string_view(game::GetMap(game::MapId::Test).name) == "Test");
+    CHECK(game::GetMap(game::MapId::Test).enemySpawns.size() == game::maps::kTestEnemySpawns.size());
+    // The Test arena's only walls are the two pillars of its arrival gate.
+    CHECK(game::GetMap(game::MapId::Test).walls.size() == 2);
+    CHECK(game::GetMap(game::MapId::Test).portals.size() == 1);
+    CHECK(game::GetMap(game::MapId::DungeonTest2).portals.empty());
+
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    CHECK(std::string_view(dungeon.name) == "DungeonTest2");
+    CHECK(dungeon.enemySpawns.empty()); // the room test map starts empty
+    CHECK(dungeon.rooms.size() == 4);
+    for (const game::MapDefinition& map : game::kMaps)
+    {
+        for (const game::WallBox& wall : map.walls)
+        {
+            CHECK(wall.min.x < wall.max.x && wall.min.y < wall.max.y && wall.min.z < wall.max.z);
+            CHECK(std::fabs(wall.min.x) <= game::MovementTuning::kArenaHalfExtent);
+            CHECK(std::fabs(wall.max.z) <= game::MovementTuning::kArenaHalfExtent);
+        }
+        // The player starts at the origin: never inside a wall, never pushed on the first tick.
+        const Vec3 start{0.0f, 0.0f, 0.0f};
+        const Vec3 resolved = game::ResolveWalls(start, game::CharacterBounds::kRadius, map.walls);
+        CHECK(test::Near(resolved.x, 0.0f) && test::Near(resolved.z, 0.0f));
+    }
+}
+
+void TestWallsPushPlayersOut()
+{
+    constexpr float r = 0.4f;
+    const std::array<game::WallBox, 2> walls{{
+        {{0.0f, 0.0f, -5.0f}, {0.5f, 4.0f, 5.0f}}, // wall along Z at x in [0, 0.5]
+        {{2.0f, 0.0f, 0.0f}, {3.0f, 1.0f, 1.0f}},  // 1 m tall block
+    }};
+    // Clear of the wall: untouched.
+    Vec3 p = game::ResolveWalls({-1.0f, 0.0f, 0.0f}, r, walls);
+    CHECK(test::Near(p.x, -1.0f));
+    // Overlapping from the -X side: pushed back until it just touches.
+    p = game::ResolveWalls({-0.2f, 0.0f, 1.0f}, r, walls);
+    CHECK(test::Near(p.x, -r) && test::Near(p.z, 1.0f));
+    // Centre inside the wall, nearer its +X face: leaves through that face.
+    p = game::ResolveWalls({0.4f, 0.0f, 0.0f}, r, walls);
+    CHECK(test::Near(p.x, 0.5f + r));
+    // Past the wall's end (corner): pushed radially away from the corner.
+    p = game::ResolveWalls({0.25f, 0.0f, 5.2f}, r, walls);
+    CHECK(test::Near(p.z, 5.0f + r) && test::Near(p.x, 0.25f));
+    // A jump above the 1 m block clears it; on the ground it blocks.
+    p = game::ResolveWalls({2.5f, 1.05f, 0.5f}, r, walls);
+    CHECK(test::Near(p.x, 2.5f));
+    p = game::ResolveWalls({1.8f, 0.0f, 0.5f}, r, walls);
+    CHECK(test::Near(p.x, 2.0f - r));
+}
+
+void TestDungeonRoomsAreWalledWithDoors()
+{
+    // The T: Start in the middle (origin), North / West / East beyond its three doors, each holding a torch.
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    const auto dt = static_cast<float>(game::kTickSeconds);
+    constexpr float kSpeed = game::MovementTuning::kMoveSpeed;
+    constexpr float r = game::CharacterBounds::kRadius;
+    const auto walk = [&](Vec3 p, Vec3 step) {
+        for (int i = 0; i < 600; ++i)
+        {
+            p = game::ResolveWalls(p + step * (kSpeed * dt), r, dungeon.walls);
+        }
+        return p;
+    };
+    const auto roomName = [&](const Vec3& p) {
+        const game::RoomArea* room = game::FindRoom(p, dungeon.rooms);
+        return room != nullptr ? std::string_view(room->name) : std::string_view("(none)");
+    };
+    CHECK(roomName({0.0f, 0.0f, 0.0f}) == "Start");
+
+    // Straight out of the middle through each door, into that room, up against its torch (a solid stand).
+    const float torchStop = 14.0f - game::TorchTuning::kFootprintHalf - r;
+    Vec3 p = walk({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "East" && test::Near(p.x, torchStop, 1e-3f));
+    p = walk({0.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "West" && test::Near(p.x, -torchStop, 1e-3f));
+    p = walk({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
+    CHECK(roomName(p) == "North" && test::Near(p.z, torchStop, 1e-3f));
+
+    // Beside the doors the walls are solid (their inner face at 6.75 m) ...
+    p = walk({0.0f, 0.0f, 4.0f}, {1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "Start" && test::Near(p.x, 6.75f - r));
+    p = walk({4.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
+    CHECK(roomName(p) == "Start" && test::Near(p.z, 6.75f - r));
+    // ... and so is every outside wall: the dungeon is sealed (Start's south wall, then East's far one).
+    p = walk({5.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
+    CHECK(roomName(p) == "Start" && test::Near(p.z, -6.75f + r));
+    p = walk({10.0f, 0.0f, 4.0f}, {1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "East" && test::Near(p.x, 20.75f - r));
+}
+
+// Arrows stop at walls: a torch behind one cannot be lit, the same torch seen through its door can.
+void TestArrowsStopAtDungeonWalls()
+{
+    collision::SweepHit sweep{};
+    const collision::Segment ray{{0.0f, 1.0f, 0.0f}, {10.0f, 1.0f, 0.0f}};
+    CHECK(collision::SweptSphereVsAabb(ray, 0.1f, {4.0f, 0.0f, -1.0f}, {5.0f, 2.0f, 1.0f}, sweep));
+    CHECK(test::Near(sweep.t, 0.39f) && test::Near(sweep.position.x, 3.9f));
+    CHECK(!collision::SweptSphereVsAabb(ray, 0.1f, {4.0f, 1.2f, -1.0f}, {5.0f, 2.0f, 1.0f}, sweep)); // passes under
+    CHECK(collision::SweptSphereVsAabb(ray, 0.1f, {-1.0f, 0.0f, -1.0f}, {1.0f, 2.0f, 1.0f}, sweep) && sweep.t == 0.0f);
+
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    const game::TorchSpot& north = dungeon.torches[0];
+    CHECK(test::Near(north.position.x, 0.0f) && test::Near(north.position.z, 14.0f));
+    const collision::Capsule volume = game::TorchHitVolume(north);
+    const auto torchPath = std::span<const collision::Capsule>(&volume, 1);
+    const auto aimFrom = [&](const Vec3& feet) {
+        return math::Normalize(game::TorchFlamePosition(north) -
+                               (feet + Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f}));
+    };
+
+    // From the middle of Start: straight through the north door, the torch comes before any wall.
+    Vec3 feet{0.0f, 0.0f, 0.0f};
+    auto torch = combat::ValidateArrowStatic(feet, aimFrom(feet), torchPath);
+    auto wall = combat::ValidateArrowWalls(feet, aimFrom(feet), dungeon.walls);
+    CHECK(torch.has_value() && torch && combat::BeforeWall(torch->timeOfImpact, wall));
+    // From (4, 0, 0) the line to it crosses z = 7 at x = 2, beside the door: the wall takes the arrow first.
+    feet = {4.0f, 0.0f, 0.0f};
+    torch = combat::ValidateArrowStatic(feet, aimFrom(feet), torchPath);
+    wall = combat::ValidateArrowWalls(feet, aimFrom(feet), dungeon.walls);
+    CHECK(torch.has_value() && wall.has_value());
+    if (torch && wall)
+    {
+        CHECK(!combat::BeforeWall(torch->timeOfImpact, wall));
+        CHECK(test::Near(wall->impactPosition.z, 6.75f - game::FrostArcherTuning::kArrowRadius, 1e-2f));
+    }
+}
+
+// ----- Dungeon torch puzzle --------------------------------------------------
+void TestTorchPuzzleLightsEachOnceAndSolves()
+{
+    const std::array<game::TorchSpot, 3> spots{{{{5.0f, 0.0f, 0.0f}}, {{0.0f, 0.0f, 5.0f}}, {{-5.0f, 0.0f, 0.0f}}}};
+    game::TorchPuzzle puzzle;
+    CHECK(!puzzle.Solved()); // no torches: nothing to solve, the stair stays shut
+    puzzle.Load(spots);
+    CHECK(puzzle.TorchCount() == 3 && puzzle.LitCount() == 0 && !puzzle.Solved());
+    CHECK(puzzle.Light(1) && puzzle.IsLit(1) && puzzle.LitMask() == 0b010);
+    CHECK(!puzzle.Light(1)); // already burning
+    CHECK(!puzzle.Light(3)); // no such torch
+    CHECK(puzzle.Light(0) && !puzzle.Solved());
+    CHECK(puzzle.Light(2) && puzzle.Solved() && puzzle.LitCount() == 3);
+    puzzle.Load(spots); // reloading the map puts every fire out
+    CHECK(puzzle.LitMask() == 0);
+    puzzle.SetLitMask(0xFF); // a room mask: bits past the torch count are dropped
+    CHECK(puzzle.LitMask() == 0b111 && puzzle.Solved());
+}
+
+void TestArrowLightsTheFirstTorchOnItsPath()
+{
+    // Two torches in a row along +Z from a shooter at the origin, a third off to the side.
+    const std::array<game::TorchSpot, 3> spots{{{{0.0f, 0.0f, 12.0f}}, {{0.0f, 0.0f, 6.0f}}, {{6.0f, 0.0f, 0.0f}}}};
+    game::TorchPuzzle puzzle;
+    puzzle.Load(spots);
+    std::array<collision::Capsule, game::TorchPuzzle::kMaxTorches> volumes{};
+    const std::size_t count = puzzle.CollectHitVolumes(volumes);
+    CHECK(count == 3);
+    const auto statics = std::span<const collision::Capsule>(volumes.data(), count);
+
+    // Level shot from the muzzle (kAttackHeight 1.3 m, inside the torch's [0.85, 2.1] band): the nearer one.
+    const auto hit = combat::ValidateArrowStatic({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, statics);
+    CHECK(hit.has_value() && hit->index == 1);
+    if (hit)
+    {
+        CHECK(test::Near(hit->impactPosition.z,
+                         6.0f - game::TorchTuning::kHitRadius - game::FrostArcherTuning::kArrowRadius, 1e-2f));
+        // The same path parameter as ValidateArrow: comparable with an enemy hit.
+        CHECK(test::Near(hit->timeOfImpact * game::FrostArcherTuning::kMaxRange, hit->impactPosition.z, 1e-2f));
+    }
+    // Aimed between them: nothing. Aimed high over the torch (past its flame): nothing.
+    CHECK(!combat::ValidateArrowStatic({0.0f, 0.0f, 0.0f}, math::Normalize(Vec3{1.0f, 0.0f, 1.0f}), statics));
+    CHECK(!combat::ValidateArrowStatic({0.0f, 0.0f, 0.0f}, math::Normalize(Vec3{0.0f, 0.5f, 1.0f}), statics));
+    CHECK(!combat::ValidateArrowStatic({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, statics)); // malformed aim
+
+    // Exit pad: XZ footprint, up to its top.
+    const game::StairSpot stair{{0.0f, 0.0f, 0.0f}, 0.0f, {-1.0f, 0.0f, -2.0f}, {1.0f, 0.5f, -1.0f}, 0};
+    CHECK(game::OnExitPad(stair, {0.5f, 0.0f, -1.5f}));
+    CHECK(!game::OnExitPad(stair, {0.5f, 0.0f, -0.5f}));
+    CHECK(!game::OnExitPad(stair, {0.5f, 1.0f, -1.5f})); // jumping over it
+}
+
+void TestDungeonTorchesAndStairAreReachableAndSolid()
+{
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    CHECK(dungeon.torches.size() == 3 && dungeon.torches.size() <= game::TorchPuzzle::kMaxTorches);
+    CHECK(dungeon.stairs.size() == 1);
+    // Every torch stands inside a room, and its stand is solid: a player is pushed out of it.
+    for (const game::TorchSpot& torch : dungeon.torches)
+    {
+        CHECK(game::FindRoom(torch.position, dungeon.rooms) != nullptr);
+        const Vec3 pushed = game::ResolveWalls(torch.position + Vec3{0.1f, 0.0f, 0.0f},
+                                               game::CharacterBounds::kRadius, dungeon.walls);
+        CHECK(std::fabs(pushed.x - torch.position.x) >= game::TorchTuning::kFootprintHalf);
+    }
+    // The stair's pad is free floor in a room (a player standing on its middle is not pushed), and leads to a map.
+    const game::StairSpot& stair = dungeon.stairs[0];
+    CHECK(game::IsValidMap(stair.exitMap));
+    const Vec3 padCentre{(stair.padMin.x + stair.padMax.x) * 0.5f, 0.0f, (stair.padMin.z + stair.padMax.z) * 0.5f};
+    CHECK(game::OnExitPad(stair, padCentre));
+    CHECK(game::FindRoom(padCentre, dungeon.rooms) != nullptr);
+    const Vec3 standing = game::ResolveWalls(padCentre, game::CharacterBounds::kRadius, dungeon.walls);
+    CHECK(test::Near(standing.x, padCentre.x) && test::Near(standing.z, padCentre.z));
+    // The steps themselves are solid: walking up the climb direction from the pad stops before the stair.
+    const Vec3 climb{std::sin(stair.yaw), 0.0f, std::cos(stair.yaw)};
+    Vec3 p = padCentre;
+    for (int i = 0; i < 120; ++i)
+    {
+        p = game::ResolveWalls(p + climb * 0.1f, game::CharacterBounds::kRadius, dungeon.walls);
+    }
+    CHECK(math::Dot(p - stair.position, climb) < 0.0f);
+}
+
+// The exit stair's climb path: walk to the flight's foot, up it with the root riding the treads (one step per half
+// cycle of M_StairClimb), across the landing into the arch, then stand there.
+void TestStairClimbFollowsTheFlight()
+{
+    using T = game::StairClimbTuning;
+    CHECK(test::Near(T::kClimbSpeed * T::kClimbCycleSeconds, 2.0f * T::kRun)); // two steps per clip cycle
+
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    const game::StairSpot& stair = dungeon.stairs[0];
+    const Vec3 start{0.8f, 0.0f, (stair.padMin.z + stair.padMax.z) * 0.5f}; // on the pad, off centre
+    const game::StairClimbTimes times = game::StairClimbTimesFrom(stair, start);
+    CHECK(times.approach > 0.0f && test::Near(times.climb, T::kClimbEndZ / T::kClimbSpeed));
+
+    game::StairClimbPose pose = game::EvaluateStairClimb(stair, start, 0.0f);
+    CHECK(test::Near(pose.feet.x, start.x) && test::Near(pose.feet.z, start.z) &&
+          pose.motion == game::StairClimbMotion::Walk);
+
+    // Climbing: over the first step's front edge at the start, the root on the treads' line all the way up.
+    const Vec3 up{std::sin(stair.yaw), 0.0f, std::cos(stair.yaw)};
+    for (float u : {0.0f, 0.25f, 0.5f, 0.75f, 0.99f})
+    {
+        pose = game::EvaluateStairClimb(stair, start, times.approach + u * times.climb);
+        const float along = math::Dot(pose.feet - stair.position, up);
+        CHECK(pose.motion == game::StairClimbMotion::Climb && test::Near(along, T::kClimbEndZ * u, 1e-3f));
+        CHECK(test::Near(pose.feet.y, std::min(along * T::kRise / T::kRun + T::kRootLift, T::kLandingHeight), 1e-3f));
+        CHECK(test::Near(pose.feet.x, stair.position.x, 1e-3f) && test::Near(pose.yaw, stair.yaw));
+    }
+
+    // Arrived: on the landing in the arch, still inside the Start room (the arch stands against its south wall).
+    pose = game::EvaluateStairClimb(stair, start, times.Total() + 5.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Idle && test::Near(pose.feet.y, T::kLandingHeight));
+    CHECK(test::Near(math::Dot(pose.feet - stair.position, up), T::kArchZ, 1e-3f));
+    const game::RoomArea* room = game::FindRoom(pose.feet, dungeon.rooms);
+    CHECK(room != nullptr && std::string_view(room->name) == "Start");
+}
+
+void TestPortalArrivalWalksOutOfTheGate()
+{
+    using T = game::PortalTuning;
+    const game::MapDefinition& map = game::GetMap(game::MapId::Test);
+    const game::PortalSpot& gate = map.portals[0];
+    const Vec3 forward{std::sin(gate.yaw), 0.0f, std::cos(gate.yaw)};
+
+    // She starts inside the veil, walks straight out along the opening, and stops on the spawn (the origin).
+    game::StairClimbPose pose = game::EvaluatePortalArrival(gate, 0.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Walk && test::Near(pose.yaw, gate.yaw));
+    CHECK(test::Near(math::Dot(pose.feet - gate.position, forward), T::kArrivalStart));
+    pose = game::EvaluatePortalArrival(gate, T::ArrivalSeconds() + 1.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Idle);
+    CHECK(test::Near(pose.feet.x, 0.0f, 1e-4f) && test::Near(pose.feet.y, 0.0f) && test::Near(pose.feet.z, 0.0f, 1e-4f));
+
+    // Every step of the way she is clear of the pillars: the walls never shove her sideways out of the opening.
+    for (float u = 0.0f; u <= 1.0f; u += 0.1f)
+    {
+        pose = game::EvaluatePortalArrival(gate, u * T::ArrivalSeconds());
+        const Vec3 resolved = game::ResolveWalls(pose.feet, game::CharacterBounds::kRadius, map.walls);
+        CHECK(test::Near(resolved.x, pose.feet.x) && test::Near(resolved.z, pose.feet.z));
+    }
+
+    // The pillars stand either side of the opening, as deep as the gate, and block walking through the stone.
+    for (const game::WallBox& pillar : map.walls)
+    {
+        CHECK(test::Near(pillar.max.z - pillar.min.z, 2.0f * T::kDepthHalf));
+        CHECK(std::fabs(pillar.min.x - gate.position.x) >= T::kOpeningHalf - 1e-4f ||
+              std::fabs(pillar.max.x - gate.position.x) >= T::kOpeningHalf - 1e-4f);
+    }
+    const Vec3 inStone{gate.position.x + 0.5f * (T::kOpeningHalf + T::kPillarOuter), 0.0f, gate.position.z};
+    const Vec3 pushed = game::ResolveWalls(inStone, game::CharacterBounds::kRadius, map.walls);
+    CHECK(!(test::Near(pushed.x, inStone.x) && test::Near(pushed.z, inStone.z)));
+
+    // A gate turned a quarter: pillars line up along z, she walks out along +x.
+    const game::PortalSpot side = game::PortalBehindSpawn({5.0f, 0.0f, 5.0f}, 1);
+    CHECK(test::Near(side.position.x, 5.0f - T::kArrivalEnd) && test::Near(side.position.z, 5.0f));
+    const auto sidePillars = game::PortalPillars(side, 1);
+    CHECK(test::Near(sidePillars[0].max.x - sidePillars[0].min.x, 2.0f * T::kDepthHalf));
+    pose = game::EvaluatePortalArrival(side, T::ArrivalSeconds());
+    CHECK(test::Near(pose.feet.x, 5.0f, 1e-4f) && test::Near(pose.feet.z, 5.0f, 1e-4f));
+}
+
 // ----- Enemies -------------------------------------------------------------
 void TestEnemyTables()
 {
@@ -259,7 +564,7 @@ void TestEnemyTables()
         // Arrows fly at kAttackHeight; every kind must be tall enough to be hit by one.
         CHECK(type.capsuleHeight > game::CharacterBounds::kAttackHeight);
     }
-    for (const game::EnemySpawn& spawn : game::kEnemySpawns)
+    for (const game::EnemySpawn& spawn : game::maps::kTestEnemySpawns)
     {
         CHECK(game::IsValidArchetype(static_cast<std::uint8_t>(spawn.archetype)));
         CHECK(std::fabs(spawn.position.x) <= game::MovementTuning::kArenaHalfExtent);
@@ -420,13 +725,13 @@ constexpr float kDt = static_cast<float>(game::kTickSeconds);
 std::size_t TickPool(en::EnemyPool& pool, std::span<const en::PlayerView> players, std::uint32_t tick,
                      std::vector<en::EnemyEvent>& log)
 {
-    std::array<en::EnemyEvent, en::kMaxEnemies> events{};
+    std::array<en::EnemyEvent, en::kMaxEventsPerTick> events{};
     const std::size_t count = pool.Tick({players, tick, kDt}, events);
     log.insert(log.end(), events.begin(), events.begin() + static_cast<std::ptrdiff_t>(count));
     return count;
 }
 
-void TestEnemyChasesThenAttacksOnCooldown()
+void TestEnemyChasesThenHoldsWithoutDamage()
 {
     en::EnemyPool pool;
     en::Enemy* grunt = pool.Spawn(game::EnemyArchetypeId::Grunt, {0.0f, 0.0f, 0.0f}, 0.0f);
@@ -458,18 +763,325 @@ void TestEnemyChasesThenAttacksOnCooldown()
     CHECK(grunt->position.x <= 5.0f - 0.8f * type.attackRange && grunt->position.x > 0.0f);
     CHECK(test::Near(grunt->yaw, math::kPi / 2.0f, 1e-3f)); // facing +X, toward the player
 
-    // Swings once immediately, then once per cooldown.
+    // The grunt has no attack (EnemyAttackPattern::None): it stays on the player but deals nothing.
+    CHECK(type.attackPattern == game::EnemyAttackPattern::None);
     log.clear();
     for (std::uint32_t i = 0; i <= 2 * type.attackCooldownTicks; ++i)
     {
         TickPool(pool, players, tick++, log);
     }
-    CHECK(log.size() == 3);
+    CHECK(log.empty());
+    CHECK(grunt->state == game::EnemyStateId::Attack && grunt->attackPhase == game::EnemyAttackPhase::None);
+}
+
+// ----- Ranged bolt (EnemyBolt.h) ---------------------------------------------
+// Logs which ticks fired a bolt and every bolt hit, for a Ranged at the origin and one player whose feet
+// `move(tick, feet)` returns each tick.
+struct BoltRun
+{
+    std::vector<std::uint32_t> fireTicks;
+    std::vector<en::EnemyEvent> fires;
+    std::vector<en::EnemyEvent> hits;
+};
+
+template <typename MoveFn>
+BoltRun RunRanged(en::EnemyPool& pool, std::uint32_t ticks, MoveFn move)
+{
+    BoltRun run;
+    Vec3 feet{0.0f, 0.0f, 7.0f}; // inside the 8 m attack range: it shoots without chasing
+    for (std::uint32_t tick = 1; tick <= ticks; ++tick)
+    {
+        feet = move(tick, feet);
+        const std::array players{en::PlayerView{7, feet}};
+        std::vector<en::EnemyEvent> log;
+        TickPool(pool, players, tick, log);
+        for (const en::EnemyEvent& event : log)
+        {
+            if (event.kind == en::EnemyEvent::Kind::BoltFired)
+            {
+                run.fireTicks.push_back(tick);
+                run.fires.push_back(event);
+            }
+            else if (event.kind == en::EnemyEvent::Kind::BoltHit)
+            {
+                run.hits.push_back(event);
+            }
+        }
+    }
+    return run;
+}
+
+// A player standing in range is shot every attackCooldownTicks (3 s); every ball flies to them and lands on the
+// capsule. With attackDamage 0 the hit is reported but carries no damage.
+void TestRangedBoltFiresEvery3sAndLands()
+{
+    const game::EnemyArchetype& type = game::GetArchetype(game::EnemyArchetypeId::Ranged);
+    CHECK(type.attackPattern == game::EnemyAttackPattern::Bolt);
+    CHECK(type.attackCooldownTicks == 3 * game::kTickRateHz);
+    CHECK(type.attackDamage == 0); // for now a bolt costs no hp
+
+    en::EnemyPool pool;
+    const en::Enemy* ranged = pool.Spawn(game::EnemyArchetypeId::Ranged, {0.0f, 0.0f, 0.0f}, 0.0f);
+    CHECK(ranged != nullptr);
+    if (ranged == nullptr)
+    {
+        return;
+    }
+    // Idle -> Chase (tick 1) -> Attack (tick 2) -> first shot (tick 3), then one every 180 ticks.
+    const BoltRun run = RunRanged(pool, 600, [](std::uint32_t, Vec3 feet) { return feet; });
+    CHECK((run.fireTicks == std::vector<std::uint32_t>{3, 183, 363, 543}));
+    CHECK(run.hits.size() == run.fires.size()); // all landed (~0.5 s of flight each)
+    for (std::size_t i = 0; i < run.fires.size(); ++i)
+    {
+        const en::EnemyEvent& fire = run.fires[i];
+        CHECK(fire.enemyId == ranged->entityId && fire.targetId == 7 && fire.sequence == i + 1);
+        CHECK(test::Near(fire.position.y, game::EnemyBoltTuning::kMuzzleHeight) && fire.direction.z > 0.99f);
+    }
+    for (std::size_t i = 0; i < run.hits.size(); ++i)
+    {
+        const en::EnemyEvent& hit = run.hits[i];
+        CHECK(hit.enemyId == ranged->entityId && hit.targetId == 7 && hit.sequence == i + 1 && hit.damage == 0);
+        // Stopped where the ball touches the capsule front (z = 7 - body radius - ball radius), at chest height.
+        const float front = 7.0f - game::CharacterBounds::kRadius - game::EnemyBoltTuning::kRadius;
+        CHECK(test::Near(hit.position.z, front, 0.05f));
+        CHECK(i < run.fires.size() && test::Near(hit.distance, front - run.fires[i].position.z, 0.05f));
+    }
+    CHECK(ranged->boltSequence == run.fires.size());
+}
+
+// Not homing: a player who steps 1.5 m aside right after the shot is missed, and the ball flies on to its range
+// and is gone. Clear() drops bolts in flight with the enemies.
+void TestRangedBoltIsDodgedBySidestep()
+{
+    en::EnemyPool pool;
+    CHECK(pool.Spawn(game::EnemyArchetypeId::Ranged, {0.0f, 0.0f, 0.0f}, 0.0f) != nullptr);
+    const auto inFlight = [&] {
+        return std::ranges::count_if(pool.Bolts(), [](const game::Projectile& b) { return b.active; });
+    };
+    // Shot on tick 3 at (0, 0, 7); from tick 4 the player stands at x = 1.5. The next shot is due on tick 183.
+    const auto sidestep = [](std::uint32_t tick, Vec3 feet) { return tick >= 4 ? Vec3{1.5f, 0.0f, 7.0f} : feet; };
+    const BoltRun early = RunRanged(pool, 60, sidestep);
+    CHECK(early.fires.size() == 1 && early.hits.empty() && inFlight() == 1); // past the player, still flying
+
+    en::EnemyPool later;
+    CHECK(later.Spawn(game::EnemyArchetypeId::Ranged, {0.0f, 0.0f, 0.0f}, 0.0f) != nullptr);
+    const BoltRun run = RunRanged(later, 120, sidestep);
+    CHECK(run.fires.size() == 1 && run.hits.empty());
+    CHECK(std::ranges::none_of(later.Bolts(), &game::Projectile::active)); // 20 m at 12 m/s: gone after ~100 ticks
+
+    pool.Clear(); // a map unload takes the ball still in flight with it
+    CHECK(inFlight() == 0);
+}
+
+// ----- Boss laser (BossLaser.h) ----------------------------------------------
+void TestLaserHitVolume()
+{
+    using Tuning = game::BossLaserTuning;
+    const Vec3 emitter = game::LaserEmitter({0.0f, 0.0f, 0.0f}, 0.0f); // boss at the origin facing +Z
+    CHECK(test::Near(emitter.z, Tuning::kEmitterForward) && test::Near(emitter.y, Tuning::kEmitterHeight));
+
+    const Vec3 aim{0.0f, 0.0f, 10.0f};
+    CHECK(game::LaserHitsPlayer(emitter, aim, aim));                                    // standing on the mark
+    CHECK(game::LaserHitsPlayer(emitter, aim, {1.0f, 0.0f, 10.0f}));                    // inside the ground radius
+    CHECK(!game::LaserHitsPlayer(emitter, aim, {1.3f, 0.0f, 10.0f}));                   // just outside it
+    CHECK(!game::LaserHitsPlayer(emitter, aim, {0.0f, 0.0f, 12.0f}));                   // behind the mark
+    CHECK(game::LaserHitsPlayer(emitter, aim, {0.0f, 0.0f, 9.0f}));                     // under the slanted beam
+    CHECK(net::IsValidPacketId(static_cast<std::uint16_t>(net::PacketId::S2C_PlayerHit)));
+}
+
+// Runs the boss against one player whose feet `move(tick, phase)` returns each tick; returns the attack events.
+template <typename MoveFn>
+std::vector<en::EnemyEvent> RunLaserShot(MoveFn move, std::vector<game::EnemyAttackPhase>* phases = nullptr)
+{
+    en::EnemyPool pool;
+    en::Enemy* boss = pool.Spawn(game::EnemyArchetypeId::Walpurgis, {0.0f, 0.0f, 0.0f}, 0.0f);
+    std::vector<en::EnemyEvent> log;
+    if (boss == nullptr)
+    {
+        return log;
+    }
+    Vec3 feet{0.0f, 0.0f, 10.0f}; // inside the 14 m laser range: no chase needed
+    bool started = false;
+    for (std::uint32_t tick = 1; tick < 1000; ++tick)
+    {
+        feet = move(feet, boss->attackPhase);
+        const std::array players{en::PlayerView{7, feet}};
+        TickPool(pool, players, tick, log);
+        if (phases != nullptr && (phases->empty() || phases->back() != boss->attackPhase))
+        {
+            phases->push_back(boss->attackPhase);
+        }
+        started = started || boss->attackPhase != game::EnemyAttackPhase::None;
+        if (started && boss->attackPhase == game::EnemyAttackPhase::None)
+        {
+            break; // one shot done
+        }
+    }
+    return log;
+}
+
+void TestBossLaserChargesLocksAndFiresOnce()
+{
+    std::vector<game::EnemyAttackPhase> phases;
+    const auto log = RunLaserShot([](Vec3 feet, game::EnemyAttackPhase) { return feet; }, &phases); // stands still
+    using P = game::EnemyAttackPhase;
+    CHECK((phases == std::vector{P::None, P::Charge, P::Lock, P::Fire, P::Exposed, P::None}));
+    CHECK(log.size() == 1); // the beam lasts many ticks, but hits a player once per shot
     for (const en::EnemyEvent& event : log)
     {
-        CHECK(event.kind == en::EnemyEvent::Kind::Attack && event.enemyId == grunt->entityId);
-        CHECK(event.targetId == 7 && event.damage == type.attackDamage);
+        CHECK(event.kind == en::EnemyEvent::Kind::Attack && event.targetId == 7);
+        CHECK(event.damage == 30 && event.damage == game::GetArchetype(game::EnemyArchetypeId::Walpurgis).attackDamage);
     }
+}
+
+// After every beam the spent orb is a weak point for kExposedTicks, and only then: an arrow aimed at it reports
+// weakPoint (100 damage), one aimed at her body does not (50). Three weak point hits kill her (300 hp).
+void TestBossWeakPointExposedAfterBeam()
+{
+    using Tuning = game::BossLaserTuning;
+    using P = game::EnemyAttackPhase;
+    CHECK(game::GetArchetype(game::EnemyArchetypeId::Walpurgis).maxHp == 300);
+    CHECK(game::FrostArcherTuning::kDamage == 50 && game::FrostArcherTuning::kWeakPointDamage == 100);
+
+    en::EnemyPool pool;
+    en::Enemy* boss = pool.Spawn(game::EnemyArchetypeId::Walpurgis, {0.0f, 0.0f, 0.0f}, 0.0f);
+    CHECK(boss != nullptr);
+    if (boss == nullptr)
+    {
+        return;
+    }
+    const Vec3 feet{0.0f, 0.0f, 10.0f}; // in laser range, standing still (the beam hits; it does not matter here)
+    const Vec3 muzzle = feet + Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f};
+    const std::array players{en::PlayerView{7, feet}};
+    std::array<TargetView, en::kMaxEnemies> targets{};
+    const auto shootAt = [&](const Vec3& point) {
+        const std::size_t count = pool.CollectTargets(targets);
+        return combat::ValidateArrow(7, feet, point - muzzle, std::span(targets.data(), count));
+    };
+    const auto orb = [&] { return game::LaserEmitter(boss->position, boss->yaw); };
+    const Vec3 bodyCentre{0.0f, 5.0f, 0.0f};
+
+    // Idle orb: not a weak point.
+    const auto idle = shootAt(orb());
+    CHECK(!idle || !idle->weakPoint);
+
+    std::vector<en::EnemyEvent> log;
+    std::uint32_t tick = 1;
+    while (tick < 1000 && boss->attackPhase != P::Exposed)
+    {
+        TickPool(pool, players, tick++, log);
+    }
+    CHECK(boss->attackPhase == P::Exposed);
+    const float exposedYaw = boss->yaw;
+
+    const auto weak = shootAt(orb());
+    CHECK(weak && weak->weakPoint && weak->targetId == boss->entityId);
+    const auto body = shootAt(bodyCentre);
+    CHECK(body && !body->weakPoint && body->targetId == boss->entityId);
+
+    // The window lasts exactly kExposedTicks, the boss holding still, then the orb is no target again.
+    std::uint32_t exposed = 1; // the tick that entered Exposed already counted
+    while (tick < 2000 && boss->attackPhase == P::Exposed)
+    {
+        TickPool(pool, players, tick++, log);
+        exposed += boss->attackPhase == P::Exposed ? 1 : 0;
+        CHECK(test::Near(boss->yaw, exposedYaw));
+    }
+    CHECK(exposed == Tuning::kExposedTicks);
+    CHECK(boss->attackPhase == P::None);
+    const auto closed = shootAt(orb());
+    CHECK(!closed || !closed->weakPoint);
+
+    // 300 hp: a body arrow takes 50, then 100 per weak point hit.
+    const std::uint32_t id = boss->entityId;
+    CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kDamage, tick) == en::DamageResult::Damaged);
+    CHECK(boss->hp == 250);
+    CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Damaged);
+    CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Damaged);
+    CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Killed);
+    CHECK(!boss->IsAlive() && boss->attackPhase == P::None);
+}
+
+void TestBossLaserDodgedByRunningNotWalking()
+{
+    // Sidestep along +X once the aim locks: running clears the marker in the lock window, walking does not.
+    const auto sidestep = [](float speed) {
+        return [speed](Vec3 feet, game::EnemyAttackPhase phase) {
+            if (phase == game::EnemyAttackPhase::Lock || phase == game::EnemyAttackPhase::Fire)
+            {
+                feet.x += speed * kDt;
+            }
+            return feet;
+        };
+    };
+    CHECK(RunLaserShot(sidestep(game::MovementTuning::kMoveSpeed)).empty());
+    CHECK(RunLaserShot(sidestep(game::MovementTuning::kWalkSpeed)).size() == 1);
+
+    // During the charge the aim chases the player, so running early is caught up with only at kTrackSpeed:
+    // a player who keeps running the whole time is never under the locked mark.
+    const auto run = [](Vec3 feet, game::EnemyAttackPhase phase) {
+        if (phase != game::EnemyAttackPhase::None)
+        {
+            feet.x += game::MovementTuning::kMoveSpeed * kDt;
+        }
+        return feet;
+    };
+    CHECK(RunLaserShot(run).empty());
+}
+
+// The live beam (Fire, kFireTicks long) drags its aim after the target at kFireTrackSpeed: a player who dodges the
+// locked mark and then stands still is caught again, and the aim never moves faster than that speed.
+void TestBossLaserBeamTracksTarget()
+{
+    using Tuning = game::BossLaserTuning;
+    using P = game::EnemyAttackPhase;
+    static_assert(Tuning::kFireTrackSpeed > game::MovementTuning::kWalkSpeed, "walking must not escape the beam");
+    static_assert(Tuning::kFireTrackSpeed < game::MovementTuning::kMoveSpeed, "running must escape the beam");
+    static_assert(Tuning::kFireTicks == game::kTickRateHz * 3, "the beam burns for 3 s");
+
+    en::EnemyPool pool;
+    en::Enemy* boss = pool.Spawn(game::EnemyArchetypeId::Walpurgis, {0.0f, 0.0f, 0.0f}, 0.0f);
+    CHECK(boss != nullptr);
+    if (boss == nullptr)
+    {
+        return;
+    }
+    Vec3 feet{0.0f, 0.0f, 10.0f};
+    std::vector<en::EnemyEvent> log;
+    std::uint32_t fireTicks = 0;
+    std::uint32_t hitTick = 0;
+    bool started = false;
+    for (std::uint32_t tick = 1; tick < 2000; ++tick)
+    {
+        if (boss->attackPhase == P::Lock)
+        {
+            feet.x += game::MovementTuning::kMoveSpeed * kDt; // run out of the locked mark, then stop
+        }
+        const Vec3 aimBefore = boss->aimPoint;
+        const bool firing = boss->attackPhase == P::Fire;
+        const std::array players{en::PlayerView{7, feet}};
+        const std::size_t before = log.size();
+        TickPool(pool, players, tick, log);
+        if (firing && boss->attackPhase == P::Fire)
+        {
+            const float dx = boss->aimPoint.x - aimBefore.x;
+            const float dz = boss->aimPoint.z - aimBefore.z;
+            CHECK(std::sqrt(dx * dx + dz * dz) <= Tuning::kFireTrackSpeed * kDt + 1e-4f);
+        }
+        fireTicks += boss->attackPhase == P::Fire ? 1 : 0;
+        if (log.size() > before && hitTick == 0)
+        {
+            hitTick = fireTicks;
+        }
+        started = started || boss->attackPhase != P::None;
+        if (started && boss->attackPhase == P::None)
+        {
+            break;
+        }
+    }
+    CHECK(fireTicks == Tuning::kFireTicks);
+    CHECK(log.size() == 1);                       // caught once the beam crawled over (once per shot)
+    CHECK(hitTick > 1 && hitTick < Tuning::kFireTicks); // not on the first beam tick: the dodge worked at first
 }
 
 void TestEnemyLosesTargetAndWalksHome()
@@ -516,9 +1128,13 @@ void TestEnemyDiesAndRespawns()
     const std::uint32_t id = grunt->entityId;
     std::array<combat::TargetView, en::kMaxEnemies> targets{};
 
-    CHECK(pool.ApplyDamage(id, 60, 10) == en::DamageResult::Damaged);
-    CHECK(grunt->hp == type.maxHp - 60);
-    CHECK(pool.ApplyDamage(id, 60, 10) == en::DamageResult::Killed);
+    // Damage derived from the archetype's hp (balance edits in EnemyArchetype.h must not break this): half of it
+    // wounds, then more than the rest kills.
+    const auto half = static_cast<std::uint16_t>(type.maxHp / 2);
+    CHECK(half > 0);
+    CHECK(pool.ApplyDamage(id, half, 10) == en::DamageResult::Damaged);
+    CHECK(grunt->hp == type.maxHp - half);
+    CHECK(pool.ApplyDamage(id, type.maxHp, 10) == en::DamageResult::Killed); // overkill clamps to 0
     CHECK(grunt->state == game::EnemyStateId::Dead && grunt->hp == 0);
     CHECK(pool.ApplyDamage(id, 1, 11) == en::DamageResult::Ignored); // no double kill
     CHECK(pool.ApplyDamage(game::MakeEnemyId(999), 1, 11) == en::DamageResult::Ignored);
@@ -633,6 +1249,68 @@ void TestArrowPoolIsFixed()
     CHECK(empty.Fire(1, 1, {0, 1, 0}, {0, 0, 0}, 60.0f, 80.0f) == nullptr); // no direction
 }
 
+// The hit spark plays when the arrow arrives: an impact is reported exactly once, on the tick the flight reaches
+// it, never for range or ground ends, and never while lingering.
+void TestArrowImpactIsReportedOnArrival()
+{
+    game::ProjectilePool pool;
+    CHECK(pool.Fire(3, 9, {0.0f, 1.3f, 0.0f}, {0.0f, 0.0f, 1.0f}, 60.0f, 80.0f) != nullptr);  // hits at 2.5 m
+    CHECK(pool.Fire(3, 10, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 1.0f}, 60.0f, 80.0f) != nullptr); // ground end
+    CHECK(pool.SetImpact(3, 9, 2.5f));
+
+    std::array<game::ProjectileImpact, 4> impacts{};
+    int reports = 0;
+    int reportTick = -1;
+    for (int tick = 0; tick < 30; ++tick)
+    {
+        const std::size_t n = pool.Tick(kTick, impacts);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            ++reports;
+            reportTick = tick;
+            CHECK(impacts[i].ownerId == 3 && impacts[i].sequence == 9);
+            CHECK(test::Near(impacts[i].position.z, 2.5f) && test::Near(impacts[i].position.y, 1.3f));
+            CHECK(test::Near(impacts[i].direction.z, 1.0f));
+        }
+    }
+    CHECK(reports == 1);
+    CHECK(reportTick == 2); // 1 m per tick: 1, 2, then 2.5 m on the third tick
+
+    game::ProjectilePool full;
+    CHECK(full.Fire(1, 1, {0, 1, 0}, {0, 0, 1}, 60.0f, 80.0f) != nullptr);
+    CHECK(full.SetImpact(1, 1, 0.5f));
+    CHECK(full.Tick(kTick, {}) == 0); // no room to report: dropped, the flight still ends
+    CHECK(full.Slots()[0].stopped);
+}
+
+// ----- Kill ledger -----------------------------------------------------------
+void TestKillLedgerOnlyConfirmsCreditedKills()
+{
+    game::KillLedger ledger;
+    const std::uint32_t a = game::MakeEnemyId(1);
+    const std::uint32_t b = game::MakeEnemyId(2);
+
+    CHECK(!ledger.Confirm(a)); // a report before the room credited anything is rejected
+    ledger.Credit(a);
+    ledger.Credit(b);
+    CHECK(ledger.Kills() == 2 && ledger.Confirmed() == 0);
+
+    CHECK(ledger.Confirm(b));
+    CHECK(!ledger.Confirm(b)); // the same kill reported twice counts once
+    CHECK(!ledger.Confirm(0) && !ledger.Confirm(game::MakeEnemyId(99)));
+    CHECK(ledger.Confirm(a));
+    CHECK(ledger.Kills() == 2 && ledger.Confirmed() == 2); // reports never change the authoritative count
+
+    // Fixed size: past kPendingReports unreported kills, the oldest can no longer be confirmed (still counted).
+    game::KillLedger busy;
+    for (std::uint32_t i = 1; i <= game::KillLedger::kPendingReports + 1; ++i)
+    {
+        busy.Credit(game::MakeEnemyId(i));
+    }
+    CHECK(busy.Kills() == game::KillLedger::kPendingReports + 1);
+    CHECK(!busy.Confirm(game::MakeEnemyId(1)) && busy.Confirm(game::MakeEnemyId(2)));
+}
+
 // ----- Movement ------------------------------------------------------------
 void TestJumpArc()
 {
@@ -685,6 +1363,15 @@ int main()
         {"SweptSphereVsCapsule", TestSweptSphereVsCapsule},
         {"ObbVsCapsule", TestObbVsCapsule},
         {"JumpArc", TestJumpArc},
+        {"MapTables", TestMapTables},
+        {"WallsPushPlayersOut", TestWallsPushPlayersOut},
+        {"DungeonRoomsAreWalledWithDoors", TestDungeonRoomsAreWalledWithDoors},
+        {"ArrowsStopAtDungeonWalls", TestArrowsStopAtDungeonWalls},
+        {"StairClimbFollowsTheFlight", TestStairClimbFollowsTheFlight},
+        {"PortalArrivalWalksOutOfTheGate", TestPortalArrivalWalksOutOfTheGate},
+        {"TorchPuzzleLightsEachOnceAndSolves", TestTorchPuzzleLightsEachOnceAndSolves},
+        {"ArrowLightsTheFirstTorchOnItsPath", TestArrowLightsTheFirstTorchOnItsPath},
+        {"DungeonTorchesAndStairAreReachableAndSolid", TestDungeonTorchesAndStairAreReachableAndSolid},
         {"EnemyTables", TestEnemyTables},
         {"EnemyIdsNeverCollideWithPlayers", TestEnemyIdsNeverCollideWithPlayers},
         {"RangedApproachesToShootingRange", TestRangedApproachesToShootingRange},
@@ -694,7 +1381,14 @@ int main()
         {"SlashHitsArcOnly", TestSlashHitsArcOnly},
         {"ChainLightningJumpsNearestUpToFive", TestChainLightningJumpsNearestUpToFive},
         {"ChainStopsWhenIsolated", TestChainStopsWhenIsolated},
-        {"EnemyChasesThenAttacksOnCooldown", TestEnemyChasesThenAttacksOnCooldown},
+        {"EnemyChasesThenHoldsWithoutDamage", TestEnemyChasesThenHoldsWithoutDamage},
+        {"RangedBoltFiresEvery3sAndLands", TestRangedBoltFiresEvery3sAndLands},
+        {"RangedBoltIsDodgedBySidestep", TestRangedBoltIsDodgedBySidestep},
+        {"LaserHitVolume", TestLaserHitVolume},
+        {"BossLaserChargesLocksAndFiresOnce", TestBossLaserChargesLocksAndFiresOnce},
+        {"BossLaserDodgedByRunningNotWalking", TestBossLaserDodgedByRunningNotWalking},
+        {"BossLaserBeamTracksTarget", TestBossLaserBeamTracksTarget},
+        {"BossWeakPointExposedAfterBeam", TestBossWeakPointExposedAfterBeam},
         {"EnemyLosesTargetAndWalksHome", TestEnemyLosesTargetAndWalksHome},
         {"EnemyDiesAndRespawns", TestEnemyDiesAndRespawns},
         {"EnemyPoolIsFixedCapacity", TestEnemyPoolIsFixedCapacity},
@@ -702,6 +1396,8 @@ int main()
         {"ArrowStopsAtTheGround", TestArrowStopsAtTheGround},
         {"ArrowImpactShortensAndLingers", TestArrowImpactShortensAndLingers},
         {"ArrowPoolIsFixed", TestArrowPoolIsFixed},
+        {"ArrowImpactIsReportedOnArrival", TestArrowImpactIsReportedOnArrival},
+        {"KillLedgerOnlyConfirmsCreditedKills", TestKillLedgerOnlyConfirmsCreditedKills},
     };
     return test::RunAll(tests);
 }

@@ -204,7 +204,7 @@
 | 2. Projectile | `Common/Game/Projectile.*`: 고정 풀 32개, 직선 비행, 종료(사거리, 지면, 명중). 명중은 0.25 s 동안 박힌 채로 남음. 경로 끝을 발사 시점에 정하고 명중은 경로를 줄이기만 함 (결정적, `CommonTests`로 검증) |
 | 3. 오프라인 발사 | `FrostArcher` 상태 머신(Idle, Draw, Hold, Release, Recover)이 LMB를 뗄 때 `C2S_FireArrow`를 만든다. `LocalEnemyWorld::FireArrow`가 서버와 같은 `ValidateArrow`와 `ApplyDamage(kAppliedDamage = 65535)`를 실행하고 `S2C_ArrowHit`와 `S2C_EnemyDespawn` 경로로 결과를 돌려준다 |
 | 4. 상체 레이어 | `Animator`에 상체 레이어 추가: `SetUpperBodyMask`(루트 본 + 자손), `PlayUpper`/`StopUpper`(레이어 가중치 페이드). 마스크 루트: `SpineB`, `IK.Hand.*`, `IK.Elbow.*` |
-| 5. 활 클립 | `kaname-madoka/author_bow.py`: `M_BowDraw`(0.4 s), `M_BowHold`(2 s 루프), `M_BowRelease`(0.2 s). IK 타깃을 반복 보정해서 두 소켓이 수평 조준선 위에 오도록 만든다 |
+| 5. 활 클립 | `Player/kaname-madoka/author_bow.py`: `M_BowDraw`(0.4 s), `M_BowHold`(2 s 루프), `M_BowRelease`(0.2 s). IK 타깃을 반복 보정해서 두 소켓이 수평 조준선 위에 오도록 만든다 |
 | 6. 활, 시위, nock 화살 | 활과 화살 모델은 `Tools/Soulgem/Assets/bow/source/Bow.blend`(`author_bow_model.py`)에 있고 `Bow.sgm`, `Arrow.sgm`으로 따로 쿠킹. Madoka 리그에는 소켓 본 `Socket.Bow`(왼손), `Socket.Nock`(오른손)만 추가. 시위는 렌더러의 동적 정점 버퍼(`Beam`)로 그리고, 놓으면 감쇠 스프링으로 떨린다 |
 | 7. 서버 | `GameRoom::HandleFireArrow`: 클래스, 시퀀스 재전송, 쿨다운(36틱, 지터 여유 6틱)을 검사하고 서버 자신의 위치로 판정. `S2C_ArrowHit`에 `inputSeq`, `timeOfImpact`를 추가하고 Hit, Despawn 순서로 브로드캐스트 |
 

@@ -5,9 +5,11 @@
 // Shared: the server room (EnemyPool) is the authority; the client runs the same FSM only in its offline
 // stand-in until it is networked (LocalEnemyWorld).
 
+#include "Common/Game/BossLaser.h"
 #include "Common/Game/EnemyArchetype.h"
 #include "Common/Math/MathTypes.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -30,6 +32,14 @@ struct Enemy
     std::uint32_t targetPlayerId = 0; // 0 = none
     std::uint32_t nextAttackTick = 0;
 
+    // Multi-tick attack pattern (EnemyAttackPattern::Laser). Fixed size like the rest: no per-shot allocation.
+    game::EnemyAttackPhase attackPhase = game::EnemyAttackPhase::None;
+    std::uint32_t attackPhaseTick = 0; // tick the current phase began
+    math::Vec3 aimPoint{};             // ground point the beam will strike (y = 0)
+    std::array<std::uint32_t, game::BossLaserTuning::kMaxVictims> laserVictims{}; // players this shot already hit
+    std::uint8_t laserVictimCount = 0;
+    std::uint32_t boltSequence = 0; // bolts fired so far (EnemyAttackPattern::Bolt): names each one with the owner id
+
     [[nodiscard]] const game::EnemyArchetype& Type() const noexcept { return game::GetArchetype(archetype); }
     [[nodiscard]] bool IsAlive() const noexcept { return active && state != game::EnemyStateId::Dead; }
 };
@@ -50,6 +60,13 @@ struct Enemy
     return enemy;
 }
 
+// Ticks the enemy has spent in its current attack phase at `tick` (for S2C_EnemyState), saturating at 0xFFFF.
+[[nodiscard]] inline std::uint16_t AttackPhaseTicks(const Enemy& enemy, std::uint32_t tick) noexcept
+{
+    const std::uint32_t elapsed = tick > enemy.attackPhaseTick ? tick - enemy.attackPhaseTick : 0u;
+    return static_cast<std::uint16_t>(elapsed < 0xFFFFu ? elapsed : 0xFFFFu);
+}
+
 // What the AI may chase: the room's live players, by value (no pointers into the room).
 struct PlayerView
 {
@@ -64,18 +81,27 @@ struct EnemyTickContext
     float dt;
 };
 
-// Things the FSM wants the room to act on (network, damage to players).
+// Things the FSM (and the pool's bolts) want the room to act on (network, damage to players).
 struct EnemyEvent
 {
     enum class Kind : std::uint8_t
     {
-        Attack,    // targetId takes `damage` (applied once players have HP)
+        Attack,    // targetId (a player) takes `damage`; the room applies it and broadcasts S2C_PlayerHit
         Respawned, // the enemy is alive again at home -> broadcast S2C_EnemySpawn
+        BoltFired, // enemyId shot bolt `sequence` from `position` along `direction` at targetId -> S2C_EnemyBoltFire
+                   // (EnemyPool only reports the shots it could launch)
+        BoltHit,   // that bolt struck targetId at `position`, `distance` along its path -> S2C_EnemyBoltHit; the
+                   // room applies `damage` (the owner's attackDamage) only when it is above 0
     };
     Kind kind;
     std::uint32_t enemyId;
     std::uint32_t targetId;
     std::uint16_t damage;
+    // Bolt events only.
+    std::uint32_t sequence = 0;
+    math::Vec3 position{};
+    math::Vec3 direction{}; // unit
+    float distance = 0.0f;
 };
 
 // Fixed-capacity event output: drops (and counts) events past capacity instead of allocating.

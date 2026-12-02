@@ -174,7 +174,7 @@ std::size_t Animator::SetUpperBodyMask(std::span<const std::string_view> roots)
     return count;
 }
 
-bool Animator::PlayUpper(std::string_view clipName, float fadeSeconds)
+bool Animator::PlayUpper(std::string_view clipName, float fadeSeconds, bool restart)
 {
     const int clip = FindClip(clipName);
     if (clip < 0)
@@ -185,6 +185,17 @@ bool Animator::PlayUpper(std::string_view clipName, float fadeSeconds)
     {
         m_upper = {}; // the layer was off: start clean and let the layer weight do the fade
         m_upper.to = {clip, 0.0f};
+    }
+    else if (restart && clip == m_upper.to.clip)
+    {
+        m_upper.from = m_upper.to; // the same clip again: crossfade from where it is to its first frame
+        m_upper.to = {clip, 0.0f};
+        m_upper.blend = fadeSeconds > 0.0f ? 0.0f : 1.0f;
+        m_upper.fadeSeconds = fadeSeconds;
+        if (m_upper.blend >= 1.0f)
+        {
+            m_upper.from = {};
+        }
     }
     else
     {

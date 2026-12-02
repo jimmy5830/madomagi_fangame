@@ -99,6 +99,65 @@ MeshData GenerateSphere(std::uint32_t slices, std::uint32_t stacks)
     return mesh;
 }
 
+MeshData GenerateGrid(const GridDesc& desc)
+{
+    // sRGB-as-is colors (UNORM back buffer): dim minor lines, brighter major lines, an ice-blue arena border.
+    static constexpr float kMinor[4] = {0.16f, 0.18f, 0.22f, 1.0f};
+    static constexpr float kMajor[4] = {0.30f, 0.34f, 0.42f, 1.0f};
+    static constexpr float kBorder[4] = {0.45f, 0.70f, 1.0f, 1.0f};
+    constexpr float kLift = 0.002f; // above y = 0 so the grid never fights with feet or shadows at the ground
+
+    MeshData mesh;
+    const float h = desc.halfExtent;
+    const auto steps = static_cast<int>(std::lround(h / desc.spacing)); // lines at i * spacing, i in [-steps, steps]
+
+    // One quad seen from above, clockwise (front face), normal +Y.
+    const auto quad = [&](float x0, float z0, float x1, float z1) {
+        const auto base = static_cast<std::uint16_t>(mesh.vertices.size());
+        const float corners[4][2] = {{x0, z0}, {x0, z1}, {x1, z1}, {x1, z0}};
+        for (const auto& c : corners)
+        {
+            Vertex v{};
+            v.position[0] = c[0];
+            v.position[1] = kLift;
+            v.position[2] = c[1];
+            v.normal[1] = 1.0f;
+            v.weights[0] = kRigidWeight;
+            mesh.vertices.push_back(v);
+        }
+        constexpr std::uint16_t kQuad[6] = {0, 1, 2, 0, 2, 3};
+        for (const std::uint16_t i : kQuad)
+        {
+            mesh.indices.push_back(static_cast<std::uint16_t>(base + i));
+        }
+    };
+    // Both lines (along Z at x = p, along X at z = p) of one kind, as one submesh.
+    const auto lines = [&](const float (&color)[4], float width, auto&& wanted) {
+        Submesh submesh{static_cast<UINT>(mesh.indices.size()), 0};
+        std::memcpy(submesh.color, color, sizeof(submesh.color));
+        for (int i = -steps; i <= steps; ++i)
+        {
+            if (!wanted(i))
+            {
+                continue;
+            }
+            const float p = static_cast<float>(i) * desc.spacing;
+            const float w = 0.5f * width;
+            quad(p - w, -h, p + w, h); // along Z
+            quad(-h, p - w, h, p + w); // along X
+        }
+        submesh.indexCount = static_cast<UINT>(mesh.indices.size()) - submesh.indexStart;
+        mesh.submeshes.push_back(submesh);
+    };
+
+    const auto border = [&](int i) { return i == -steps || i == steps; };
+    const auto major = [&](int i) { return !border(i) && desc.majorEvery > 0 && i % static_cast<int>(desc.majorEvery) == 0; };
+    lines(kMinor, desc.minorWidth, [&](int i) { return !border(i) && !major(i); });
+    lines(kMajor, desc.majorWidth, major);
+    lines(kBorder, desc.borderWidth, border);
+    return mesh;
+}
+
 bool UploadMesh(GpuDevice& device, const MeshSource& source, GpuMesh& out)
 {
     out = {};
@@ -188,7 +247,7 @@ bool UploadMesh(GpuDevice& device, const MeshData& data, GpuMesh& out)
         .vertices = data.vertices,
         .indexBytes = std::as_bytes(std::span(data.indices)),
         .indexFormat = DXGI_FORMAT_R16_UINT,
-        .submeshes = std::span(&whole, 1),
+        .submeshes = data.submeshes.empty() ? std::span(&whole, 1) : std::span<const Submesh>(data.submeshes),
     };
     return UploadMesh(device, source, out);
 }

@@ -24,10 +24,20 @@ struct Vertex
 };
 static_assert(sizeof(Vertex) == 32);
 
+// A contiguous index range drawn with one material color.
+struct Submesh
+{
+    UINT indexStart = 0;
+    UINT indexCount = 0;
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float emissive = 0.0f; // 0 = lit, 1 = unlit self-illuminated color (soulgem::SgmView::SubmeshEmissive)
+};
+
 struct MeshData
 {
     std::vector<Vertex> vertices;
     std::vector<std::uint16_t> indices;
+    std::vector<Submesh> submeshes; // empty = one white submesh over every index
 };
 
 // Unit cube centered at the origin (edge length 1). 24 vertices so each face has a flat normal.
@@ -35,13 +45,19 @@ struct MeshData
 // Unit-radius UV sphere centered at the origin.
 [[nodiscard]] MeshData GenerateSphere(std::uint32_t slices, std::uint32_t stacks);
 
-// A contiguous index range drawn with one material color.
-struct Submesh
+// Ground grid on the plane y = 0 covering [-halfExtent, halfExtent] on X and Z: one thin up-facing quad per line,
+// lifted a hair above y = 0. Three submeshes, drawn in their own colors: minor lines every `spacing` metres,
+// major lines every `majorEvery` minor lines, and the outer border.
+struct GridDesc
 {
-    UINT indexStart = 0;
-    UINT indexCount = 0;
-    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float halfExtent = 50.0f;
+    float spacing = 1.0f;
+    std::uint32_t majorEvery = 5;
+    float minorWidth = 0.02f;
+    float majorWidth = 0.05f;
+    float borderWidth = 0.12f;
 };
+[[nodiscard]] MeshData GenerateGrid(const GridDesc& desc);
 
 struct GpuMesh
 {
