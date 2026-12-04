@@ -41,6 +41,7 @@ void LocalEnemyWorld::LoadMap(game::MapId map)
     m_playerHp = game::PlayerTuning::kMaxHp;
     m_map = map;
     m_torches.Load(game::GetMap(map).torches);
+    m_darts.Load(game::GetMap(map).dartGalleries);
     for (const game::EnemySpawn& entry : game::GetMap(map).enemySpawns)
     {
         if (const game::enemy::Enemy* e = m_pool.Spawn(entry.archetype, entry.position, entry.yaw))
@@ -58,6 +59,13 @@ void LocalEnemyWorld::Tick(const math::Vec3& playerFeet, bool chaseEnabled, std:
     const game::enemy::EnemyTickContext ctx{
         visible ? std::span<const game::enemy::PlayerView>(&self, 1) : std::span<const game::enemy::PlayerView>{},
         tick, dt};
+
+    // The dart gallery (GameRoom::TickDarts): the player stepping in starts it, then its clock runs.
+    if (m_darts.TryStart(playerFeet))
+    {
+        OutputDebugStringA("[Darts] entered the gallery: the boards fly\n");
+    }
+    m_darts.Tick(dt);
 
     std::array<game::enemy::EnemyEvent, game::enemy::kMaxEventsPerTick> events{};
     const std::size_t eventCount = m_pool.Tick(ctx, events);
@@ -140,8 +148,26 @@ void LocalEnemyWorld::DamagePlayer(const game::enemy::EnemyEvent& event, EnemyTi
     out.playerHits.Push(hit);
 }
 
+bool LocalEnemyWorld::DebugClearDarts() noexcept
+{
+    bool changed = false;
+    if (m_darts.GetState() == game::DartGallery::State::Waiting)
+    {
+        m_darts.Adopt(game::DartGallery::State::Running, 0, 0.0f);
+    }
+    for (std::size_t i = 0; i < game::DartGallery::kCount; ++i)
+    {
+        changed |= m_darts.Hit(i);
+    }
+    if (m_torches.HasGated())
+    {
+        changed |= m_torches.Unlock();
+    }
+    return changed;
+}
+
 ArrowOutcome LocalEnemyWorld::FireArrow(const net::C2S_FireArrow& packet, const math::Vec3& shooterFeet,
-                                        std::uint32_t tick) noexcept
+                                        game::ClassType shooterClass, std::uint32_t tick) noexcept
 {
     std::array<combat::TargetView, game::enemy::kMaxEnemies> targets{};
     const std::size_t count = m_pool.CollectTargets(targets);
@@ -155,18 +181,58 @@ ArrowOutcome LocalEnemyWorld::FireArrow(const net::C2S_FireArrow& packet, const 
     }
     ArrowOutcome outcome;
 
-    // ... and a torch struck before any enemy (and any wall) stops it and is lit.
+    // ... a torch struck before any enemy (and any wall) stops a frost arrow and is lit (a musket ball flies through,
+    // CanLightTorches) ...
     std::array<collision::Capsule, game::TorchPuzzle::kMaxTorches> torchVolumes{};
-    const std::size_t torchCount = m_torches.CollectHitVolumes(torchVolumes);
-    const auto torch =
+    std::array<std::uint8_t, game::TorchPuzzle::kMaxTorches> torchIndices{};
+    const std::size_t torchCount =
+        game::CanLightTorches(shooterClass) ? m_torches.CollectHitVolumes(torchVolumes, torchIndices) : 0;
+    auto torch =
         combat::ValidateArrowStatic(shooterFeet, packet.aimDirection, std::span(torchVolumes.data(), torchCount));
-    if (torch && combat::BeforeWall(torch->timeOfImpact, wall) && (!hit || torch->timeOfImpact < hit->timeOfImpact))
+    if (torch && !combat::BeforeWall(torch->timeOfImpact, wall))
     {
+        torch.reset();
+    }
+
+    // ... and a musket ball breaks a dartboard it meets before anything else (arrows fly through them).
+    if (game::CanHitDarts(shooterClass))
+    {
+        std::array<collision::Capsule, game::DartGallery::kCount> dartVolumes{};
+        std::array<std::uint8_t, game::DartGallery::kCount> dartIndices{};
+        const std::size_t dartCount = m_darts.CollectHitVolumes(dartVolumes, dartIndices);
+        const auto dart =
+            combat::ValidateArrowStatic(shooterFeet, packet.aimDirection, std::span(dartVolumes.data(), dartCount));
+        if (dart && combat::BeforeWall(dart->timeOfImpact, wall) && (!hit || dart->timeOfImpact < hit->timeOfImpact) &&
+            (!torch || dart->timeOfImpact < torch->timeOfImpact))
+        {
+            const std::uint8_t board = dartIndices[dart->index];
+            (void)m_darts.Hit(board);
+            if (m_darts.Cleared())
+            {
+                (void)m_torches.Unlock();
+            }
+            auto result = net::MakePacket<net::S2C_DartGallery>();
+            result.shooterId = kLocalPlayerId;
+            result.inputSeq = packet.inputSeq;
+            result.dartIndex = board;
+            result.state = static_cast<std::uint8_t>(m_darts.GetState());
+            result.hitMask = m_darts.HitMask();
+            result.seconds = m_darts.Seconds();
+            result.impactPosition = dart->impactPosition;
+            result.timeOfImpact = dart->timeOfImpact;
+            outcome.dart = result;
+            return outcome;
+        }
+    }
+
+    if (torch && (!hit || torch->timeOfImpact < hit->timeOfImpact))
+    {
+        const std::uint8_t index = torchIndices[torch->index];
         auto lit = net::MakePacket<net::S2C_TorchLit>();
         lit.shooterId = kLocalPlayerId;
         lit.inputSeq = packet.inputSeq;
-        lit.torchIndex = static_cast<std::uint8_t>(torch->index);
-        lit.newlyLit = m_torches.Light(torch->index) ? 1 : 0;
+        lit.torchIndex = index;
+        lit.newlyLit = m_torches.Light(index) ? 1 : 0;
         lit.litMask = m_torches.LitMask();
         lit.impactPosition = torch->impactPosition;
         lit.timeOfImpact = torch->timeOfImpact;
@@ -178,9 +244,8 @@ ArrowOutcome LocalEnemyWorld::FireArrow(const net::C2S_FireArrow& packet, const 
         return outcome;
     }
 
-    // Same rule as the room: 50 on a body, 100 on an exposed weak point.
-    const std::uint16_t damage =
-        hit->weakPoint ? game::FrostArcherTuning::kWeakPointDamage : game::FrostArcherTuning::kDamage;
+    // Same rule as the room: the class's own damage on a body, kWeakPointDamage on an exposed weak point.
+    const std::uint16_t damage = game::RangedDamage(shooterClass, hit->weakPoint);
     auto result = net::MakePacket<net::S2C_ArrowHit>();
     result.shooterId = kLocalPlayerId;
     result.inputSeq = packet.inputSeq;

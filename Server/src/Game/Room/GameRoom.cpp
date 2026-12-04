@@ -122,7 +122,8 @@ void Integrate(Kinematics& k, float moveX, float moveZ, float yaw, bool sprint, 
     k.position.x = math::Clamp(k.position.x + planar.x * dt, -kEdge, kEdge);
     k.position.z = math::Clamp(k.position.z + planar.z * dt, -kEdge, kEdge);
     k.position = game::ResolveWalls(k.position, game::CharacterBounds::kRadius, walls);
-    game::StepVertical(k.position.y, k.velocity.y, jump, dt); // same step the client predicts with
+    // Same step the client predicts with, landing on a raised floor (a wall top) under her if there is one.
+    game::StepVertical(k.position.y, k.velocity.y, jump, dt, game::GroundHeight(k.position, walls));
     k.velocity.x = planar.x;
     k.velocity.z = planar.z;
     k.yaw = facing;
@@ -147,6 +148,17 @@ GameRoom::GameRoom(game::MapId map) : m_map(game::IsValidMap(static_cast<std::ui
         }
     }
     m_torches.Load(game::GetMap(m_map).torches);
+    m_darts.Load(game::GetMap(m_map).dartGalleries);
+}
+
+::net::S2C_DartGallery GameRoom::MakeDartState() const noexcept
+{
+    auto state = ::net::MakePacket<::net::S2C_DartGallery>();
+    state.dartIndex = ::net::kNoDart;
+    state.state = static_cast<std::uint8_t>(m_darts.GetState());
+    state.hitMask = m_darts.HitMask();
+    state.seconds = m_darts.Seconds();
+    return state;
 }
 
 template <::net::Packet T>
@@ -388,6 +400,11 @@ void GameRoom::HandleLogin(const Connection& conn, std::span<const std::byte> pa
         state.litMask = m_torches.LitMask();
         SendTo(conn, state);
     }
+    // And the dart gallery's run (which also says whether the gated torches stand).
+    if (m_darts.Present())
+    {
+        SendTo(conn, MakeDartState());
+    }
 
     if (PlayerCount() == 2)
     {
@@ -451,9 +468,9 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
 {
     RoomPlayer* player = FindPlayer(conn);
     ::net::C2S_FireArrow fire{};
-    if (player == nullptr || !ReadPacket(packet, fire) || player->classType != game::ClassType::FrostArcher)
+    if (player == nullptr || !ReadPacket(packet, fire) || !game::IsRangedClass(player->classType))
     {
-        return; // not in the room, malformed, or not an archer
+        return; // not in the room, malformed, or not a ranged class (archer / musket gunner)
     }
     if (fire.inputSeq <= player->lastAttackSeq || m_tickIndex + kArrowCooldownToleranceTicks < player->nextArrowTick)
     {
@@ -465,7 +482,7 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
         return;
     }
     player->lastAttackSeq = fire.inputSeq;
-    player->nextArrowTick = m_tickIndex + kArrowCooldownTicks;
+    player->nextArrowTick = m_tickIndex + RangedCooldownTicks(player->classType);
 
     // The muzzle comes from the room's own position for this player, never from the packet.
     std::array<combat::TargetView, kMaxTargets> targets{};
@@ -480,17 +497,57 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
     }
 
     // Puzzle torches are on the same path: one struck before any entity (and any wall) stops the arrow and is lit.
+    // Only a frost arrow sees them (CanLightTorches): a musket ball flies through.
     std::array<collision::Capsule, game::TorchPuzzle::kMaxTorches> torchVolumes{};
-    const std::size_t torchCount = m_torches.CollectHitVolumes(torchVolumes);
-    const auto torch = combat::ValidateArrowStatic(player->kin.position, fire.aimDirection,
-                                                   std::span(torchVolumes.data(), torchCount));
-    if (torch && combat::BeforeWall(torch->timeOfImpact, wall) && (!hit || torch->timeOfImpact < hit->timeOfImpact))
+    std::array<std::uint8_t, game::TorchPuzzle::kMaxTorches> torchIndices{};
+    const std::size_t torchCount = game::CanLightTorches(player->classType)
+                                       ? m_torches.CollectHitVolumes(torchVolumes, torchIndices)
+                                       : 0;
+    auto torch = combat::ValidateArrowStatic(player->kin.position, fire.aimDirection,
+                                             std::span(torchVolumes.data(), torchCount));
+    if (torch && !combat::BeforeWall(torch->timeOfImpact, wall))
     {
+        torch.reset();
+    }
+
+    // Dartboards: only a musket ball breaks one, and only if it meets the board before anything else.
+    if (game::CanHitDarts(player->classType))
+    {
+        std::array<collision::Capsule, game::DartGallery::kCount> dartVolumes{};
+        std::array<std::uint8_t, game::DartGallery::kCount> dartIndices{};
+        const std::size_t dartCount = m_darts.CollectHitVolumes(dartVolumes, dartIndices);
+        const auto dart = combat::ValidateArrowStatic(player->kin.position, fire.aimDirection,
+                                                      std::span(dartVolumes.data(), dartCount));
+        if (dart && combat::BeforeWall(dart->timeOfImpact, wall) &&
+            (!hit || dart->timeOfImpact < hit->timeOfImpact) && (!torch || dart->timeOfImpact < torch->timeOfImpact))
+        {
+            const std::uint8_t board = dartIndices[dart->index];
+            (void)m_darts.Hit(board);
+            auto result = MakeDartState();
+            result.shooterId = player->playerId;
+            result.inputSeq = fire.inputSeq;
+            result.dartIndex = board;
+            result.impactPosition = dart->impactPosition;
+            result.timeOfImpact = dart->timeOfImpact;
+            Broadcast(result);
+            std::printf("[Room] player %u broke dartboard %u (%zu/%zu)\n", player->playerId,
+                        static_cast<unsigned>(board), m_darts.HitCount(), game::DartGallery::kCount);
+            if (m_darts.Cleared() && m_torches.Unlock())
+            {
+                std::printf("[Room] dart gallery cleared: the gated torches stand\n");
+            }
+            return;
+        }
+    }
+
+    if (torch && (!hit || torch->timeOfImpact < hit->timeOfImpact))
+    {
+        const std::uint8_t index = torchIndices[torch->index];
         auto lit = ::net::MakePacket<::net::S2C_TorchLit>();
         lit.shooterId = player->playerId;
         lit.inputSeq = fire.inputSeq;
-        lit.torchIndex = static_cast<std::uint8_t>(torch->index);
-        lit.newlyLit = m_torches.Light(torch->index) ? 1 : 0;
+        lit.torchIndex = index;
+        lit.newlyLit = m_torches.Light(index) ? 1 : 0;
         lit.litMask = m_torches.LitMask();
         lit.impactPosition = torch->impactPosition;
         lit.timeOfImpact = torch->timeOfImpact;
@@ -498,8 +555,8 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
         if (lit.newlyLit != 0)
         {
             std::printf("[Room] player %u lit torch %u (%zu/%zu)%s\n", player->playerId,
-                        static_cast<unsigned>(torch->index), m_torches.LitCount(), m_torches.TorchCount(),
-                        m_torches.Solved() ? ": puzzle solved, the stair is open" : "");
+                        static_cast<unsigned>(index), m_torches.LitCount(), m_torches.TorchCount(),
+                        m_torches.Solved() ? ": puzzle solved, the exit is open" : "");
         }
         return;
     }
@@ -508,9 +565,8 @@ void GameRoom::HandleFireArrow(const Connection& conn, std::span<const std::byte
         return; // a miss needs no packet: every client already shows its own predicted arrow flying on
     }
 
-    // 50 on a body, 100 on an exposed weak point (the boss's red orb after a laser).
-    const std::uint16_t damage =
-        hit->weakPoint ? game::FrostArcherTuning::kWeakPointDamage : game::FrostArcherTuning::kDamage;
+    // The class's own damage on a body (bow / musket), kWeakPointDamage on an exposed weak point (the boss's red orb).
+    const std::uint16_t damage = game::RangedDamage(player->classType, hit->weakPoint);
     auto result = ::net::MakePacket<::net::S2C_ArrowHit>();
     result.shooterId = player->playerId;
     result.inputSeq = fire.inputSeq;
@@ -626,6 +682,7 @@ void GameRoom::Tick()
     }
 
     TickEnemies(dt);
+    TickDarts(dt);
 
     if (m_tickIndex % kStateBroadcastEveryTicks != 0)
     {
@@ -679,6 +736,24 @@ void GameRoom::Tick()
 // ---------------------------------------------------------------------------
 // Enemies
 // ---------------------------------------------------------------------------
+void GameRoom::TickDarts(float dt)
+{
+    if (!m_darts.Present())
+    {
+        return;
+    }
+    for (const RoomPlayer& player : m_players)
+    {
+        if (player.active && m_darts.TryStart(player.kin.position))
+        {
+            Broadcast(MakeDartState());
+            std::printf("[Room] player %u entered the dart gallery: the boards fly\n", player.playerId);
+            break;
+        }
+    }
+    m_darts.Tick(dt);
+}
+
 void GameRoom::TickEnemies(float dt)
 {
     std::array<game::enemy::PlayerView, kMaxPlayers> players{};

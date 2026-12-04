@@ -29,10 +29,15 @@ set(CLIENT_SOURCES
     src/Gameplay/BowRig.cpp
     src/Gameplay/HeldWeapon.h
     src/Gameplay/HeldWeapon.cpp
+    src/Gameplay/RibbonGrapple.h
+    src/Gameplay/RibbonGrapple.cpp
     src/Gameplay/AimReticle.h
     src/Gameplay/AimReticle.cpp
     src/Gameplay/HitSparkEffects.h
     src/Gameplay/HitSparkEffects.cpp
+    src/Gameplay/MusketGunner.h
+    src/Gameplay/MusketShot.h
+    src/Gameplay/MusketShot.cpp
     src/Gameplay/KillCounter.h
     src/Gameplay/KillCounter.cpp
     src/Gameplay/WalpLaserEffects.h
@@ -52,6 +57,8 @@ set(CLIENT_SOURCES
     src/Gameplay/Characters/MadokaBase.cpp
     src/Gameplay/Characters/SayakaBase.h
     src/Gameplay/Characters/SayakaBase.cpp
+    src/Gameplay/Characters/MamiBase.h
+    src/Gameplay/Characters/MamiBase.cpp
     # Gameplay / Enemies (client view of server-owned enemies)
     src/Gameplay/Enemies/EnemyBase.h
     src/Gameplay/Enemies/EnemyBase.cpp
@@ -102,11 +109,42 @@ soulgem_cook(CLIENT_COOKED_ASSETS
     OPTIONS --objects Arrow --pivot object --forward=-Y)
 # Sayaka (Player/sayaka-miki): author_import.py sizes and grounds her on the Blender origin in metres (--pivot object,
 # no --scale); author_clips.py derives the game clips and Socket.Sabre. Only those s_* clips are cooked, not the ~40
-# imported S_* clips they come from. s_jump and s_attack play once.
+# imported S_* clips they come from. s_jump and s_attack play once. Her three materials each carry their own shaded
+# texture; --palette-from-materials reduces each to a palette and splits the triangles by colour (no runtime textures).
 soulgem_cook(CLIENT_COOKED_ASSETS
     SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/Player/sayaka-miki/source/Sayaka.blend
     NAME Sayaka # -> assets/Sayaka.sgm, SayakaBase::ModelFile()
-    OPTIONS --pivot object --forward=-Y --actions s_idle,s_walk,s_run,s_jump,s_attack --oneshot s_jump,s_attack)
+    OPTIONS --pivot object --forward=-Y --actions s_idle,s_walk,s_run,s_jump,s_attack --oneshot s_jump,s_attack
+            --palette-from-materials)
+# Mami (Player/mami-tomoe): the same exporter and pipeline as Sayaka (author_import.py via ../idgeyoga_import.py, then
+# author_clips.py): only the mami_* clips are cooked; mami_jump, mami_musket_raise / _fire and mami_ribbon_throw play
+# once. author_clips.py also adds Socket.Musket in her left hand, where her musket (below) is held; her ribbon (below)
+# is drawn by RibbonGrapple.
+soulgem_cook(CLIENT_COOKED_ASSETS
+    SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/Player/mami-tomoe/source/Mami.blend
+    NAME Mami # -> assets/Mami.sgm, MamiBase::ModelFile()
+    OPTIONS --pivot object --forward=-Y
+            --actions mami_idle,mami_walk,mami_run,mami_jump,mami_musket_raise,mami_musket_aim,mami_musket_fire,mami_ribbon_throw,mami_ribbon_fly
+            --oneshot mami_jump,mami_musket_raise,mami_musket_fire,mami_ribbon_throw --palette-from-materials)
+# Her musket (musket/author_musket.py): metres, origin = the stock's wrist (her grip), barrel along engine +Z;
+# attached in game to Socket.Musket (MamiBase::Weapons, MusketGeometry::kMuzzle).
+soulgem_cook(CLIENT_COOKED_ASSETS
+    SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/musket/source/Musket.blend
+    NAME Musket # -> assets/Musket.sgm, MamiBase::Weapons()
+    OPTIONS --objects Musket --pivot object --forward=-Y)
+# Mami's ribbon (ribbon/author_ribbon.py): the band stretched from her hand (unit length along engine +Z) and the
+# coil wound round a stick, each cooked on its own so RibbonGrapple can stretch / wind each; and the ribbon stick
+# (stick/author_stick.py, foot on the origin) drawn at every game::StickSpot of the map.
+foreach(part Band Coil)
+    soulgem_cook(CLIENT_COOKED_ASSETS
+        SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/ribbon/source/Ribbon.blend
+        NAME Ribbon${part} # -> assets/Ribbon<part>.sgm, RibbonGrapple
+        OPTIONS --objects Ribbon${part} --pivot object --forward=-Y)
+endforeach()
+soulgem_cook(CLIENT_COOKED_ASSETS
+    SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/stick/source/Stick.blend
+    NAME Stick # -> assets/Stick.sgm, RibbonGrapple
+    OPTIONS --objects Stick --pivot object --forward=-Y)
 # Her sabre (sabre/author_sabre.py): metres, origin = the grip, attached in game to Socket.Sabre.
 soulgem_cook(CLIENT_COOKED_ASSETS
     SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/sabre/source/Sabre.blend
@@ -122,10 +160,16 @@ soulgem_cook(CLIENT_COOKED_ASSETS
     SOURCE ${MAPS_DIR}/Test/source/Test.blend
     NAME Test # -> assets/Test.sgm, game::MapId::Test (the ruined-city arena)
     OPTIONS --collections ${MAP_BACKDROP_COLLECTIONS} --pivot object --forward=+Y)
-# DungeonTest2: a copy of Test plus the DT_Rooms collection built by Maps/DungeonTest2/author_rooms.py.
+# DungeonTest2: a copy of Test plus the DT_Rooms collection built by Maps/DungeonTest2/author_test2.py.
 soulgem_cook(CLIENT_COOKED_ASSETS
     SOURCE ${MAPS_DIR}/DungeonTest2/source/DungeonTest2.blend
     NAME DungeonTest2 # -> assets/DungeonTest2.sgm, game::MapId::DungeonTest2
+    OPTIONS --collections ${MAP_BACKDROP_COLLECTIONS},DT_Rooms --pivot object --forward=+Y)
+# DungeonTest3: a copy of Test plus the DT_Rooms collection built by Maps/DungeonTest3/author_test3.py (the hall with
+# its upper floor). DungeonTest2's stairwell cuts the ground with a Boolean modifier (cutter in DT_Cutters, not cooked).
+soulgem_cook(CLIENT_COOKED_ASSETS
+    SOURCE ${MAPS_DIR}/DungeonTest3/source/DungeonTest3.blend
+    NAME DungeonTest3 # -> assets/DungeonTest3.sgm, game::MapId::DungeonTest3
     OPTIONS --collections ${MAP_BACKDROP_COLLECTIONS},DT_Rooms --pivot object --forward=+Y)
 # Walpurgis boss (walp): one textured material, hand-painted in flat colours. The engine has no textures yet, so
 # --palette-texture bakes the paint under each triangle's UVs into per-colour submeshes. The gear is cooked on its
@@ -150,6 +194,14 @@ foreach(part Burst Core Ring)
         SOURCE ${HIT_SPARK_BLEND}
         NAME HitSpark${part} # -> assets/HitSpark<part>.sgm, kHitSpark*File in main.cpp
         OPTIONS --objects Spark${part} --pivot object --forward=-Y)
+endforeach()
+# Musket impact effect (yellow spark burst), built by Tools/Soulgem/Assets/fx/author_musket_spark.py: the twinkle flash
+# and the ray fan, each cooked on its own (HitSparkEffects, SparkStyle::Musket). Same axes as HitSpark.blend.
+foreach(part Star Rays)
+    soulgem_cook(CLIENT_COOKED_ASSETS
+        SOURCE ${PROJECT_SOURCE_DIR}/Tools/Soulgem/Assets/fx/source/MusketSpark.blend
+        NAME MusketSpark${part} # -> assets/MusketSpark<part>.sgm, kMusketSpark*File in main.cpp
+        OPTIONS --objects MusketSpark${part} --pivot object --forward=-Y)
 endforeach()
 # Walpurgis boss laser (blue pillar), built by Tools/Soulgem/Assets/fx/author_walp_laser.py: four parts cooked on
 # their own so WalpLaserEffects can place and animate each (charge orb, ground marker, pillar, splash, and the red
@@ -204,13 +256,14 @@ foreach(part PortalFrame PortalVeil)
         NAME ${part} # -> assets/<part>.sgm, kDungeonPropFiles in main.cpp
         OPTIONS --objects ${part} --pivot object --forward=-Y)
 endforeach()
-add_custom_target(ClientAssets DEPENDS ${CLIENT_COOKED_ASSETS})
+# The copy to <exe dir>/assets belongs to the asset target, not to Client's POST_BUILD: a post-build step only runs
+# when Client.exe links, so a failed link (the game still running: LNK1168) used to leave stale maps in the exe dir.
+add_custom_target(ClientAssets
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${SOULGEM_ASSET_DIR} $<TARGET_FILE_DIR:Client>/assets
+    DEPENDS ${CLIENT_COOKED_ASSETS}
+    COMMENT "Copying cooked assets")
 set_target_properties(ClientAssets PROPERTIES FOLDER "Client")
 add_dependencies(Client ClientAssets)
-
-add_custom_command(TARGET Client POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${SOULGEM_ASSET_DIR} $<TARGET_FILE_DIR:Client>/assets
-    COMMENT "Copying cooked assets")
 
 if(PROJECT_BUILD_TESTS AND SOULGEM_BLENDER)
     # End-to-end: the real cooked player must pass structural validation and the winding check.
@@ -221,9 +274,20 @@ if(PROJECT_BUILD_TESTS AND SOULGEM_BLENDER)
     # Sayaka (author_import.py from the .glb) and her sabre (author_sabre.py, closed solids) cook without folded faces.
     add_test(NAME SoulgemCookedSayaka COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/Sayaka.sgm --strict)
     add_test(NAME SoulgemCookedSabre COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/Sabre.sgm --strict)
+    # Mami's musket (author_musket.py) and its impact sparks (author_musket_spark.py) are closed solids too.
+    foreach(part Musket MusketSparkStar MusketSparkRays)
+        add_test(NAME SoulgemCooked${part} COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/${part}.sgm --strict)
+    endforeach()
+    # Mami's source mesh has 2 inverted triangles (of 6955), so only the structural validation, not --strict.
+    add_test(NAME SoulgemCookedMami COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/Mami.sgm)
+    # The ribbon parts and the stick are closed swept solids (author_ribbon.py, author_stick.py).
+    foreach(part RibbonBand RibbonCoil Stick)
+        add_test(NAME SoulgemCooked${part} COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/${part}.sgm --strict)
+    endforeach()
     # The maps are generated geometry (Maps/<name>/source/<name>.blend): they must stay free of folded faces.
     add_test(NAME SoulgemCookedMapTest COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/Test.sgm --strict)
     add_test(NAME SoulgemCookedMapDungeonTest2 COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/DungeonTest2.sgm --strict)
+    add_test(NAME SoulgemCookedMapDungeonTest3 COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/DungeonTest3.sgm --strict)
     # WalpurgisBody has 4 inverted triangles in the source mesh, so only the gear gets the strict check.
     add_test(NAME SoulgemCookedWalpurgisGear COMMAND soulgem-inspect ${SOULGEM_ASSET_DIR}/WalpurgisGear.sgm --strict)
     # The hit spark parts are generated geometry (author_hit_spark.py): no folded faces either.

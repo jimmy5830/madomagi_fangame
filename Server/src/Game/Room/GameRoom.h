@@ -5,6 +5,7 @@
 
 #include "Common/Combat/HitValidator.h"
 #include "Common/Game/CombatClass.h"
+#include "Common/Game/DartGallery.h"
 #include "Common/Game/EnemyPool.h"
 #include "Common/Game/KillLedger.h"
 #include "Common/Game/Map.h"
@@ -35,7 +36,11 @@ inline constexpr std::uint32_t kInputTimeoutTicks = 10;       // ~167 ms without
 inline constexpr std::uint32_t kMaxTargets = kMaxPlayers + game::enemy::kMaxEnemies; // hit-validation candidates
 // Frost Archer cooldown in room ticks (FrostArcherTuning::kCooldownMs at kTickRateHz). The client measures the same
 // cooldown in its own clock, so packets may arrive a little closer together than that: allow ~100 ms of jitter.
-inline constexpr std::uint32_t kArrowCooldownTicks = game::FrostArcherTuning::kCooldownMs * game::kTickRateHz / 1000;
+// Ticks between two accepted ranged shots of this class (the bow's 600 ms, the musket's 450 ms).
+[[nodiscard]] constexpr std::uint32_t RangedCooldownTicks(game::ClassType type) noexcept
+{
+    return game::RangedCooldownMs(type) * game::kTickRateHz / 1000;
+}
 inline constexpr std::uint32_t kArrowCooldownToleranceTicks = game::kTickRateHz / 10;
 
 // A connection as seen by the room. `id` disambiguates reuse of the same pooled Session object.
@@ -113,6 +118,9 @@ public:
     [[nodiscard]] const game::enemy::EnemyPool& Enemies() const noexcept { return m_enemies; }
     // The map's torch puzzle (game::TorchPuzzle): which torches arrows have lit.
     [[nodiscard]] const game::TorchPuzzle& Torches() const noexcept { return m_torches; }
+    // The map's dart gallery gimmick (game::DartGallery): started by the first player to step in, boards broken by
+    // musket balls; cleared, it unlocks the gated torches.
+    [[nodiscard]] const game::DartGallery& Darts() const noexcept { return m_darts; }
 
     // A player's authoritative monster kill count, and how many of those kills its client reported (0 if unknown).
     [[nodiscard]] std::uint32_t KillCount(std::uint32_t playerId) const noexcept;
@@ -140,10 +148,11 @@ private:
     void HandleLogin(const Connection& conn, std::span<const std::byte> packet);
     void HandleMoveInput(const Connection& conn, std::span<const std::byte> packet);
     void HandlePing(const Connection& conn, std::span<const std::byte> packet);
-    // Frost Archer: rebuilds the shot from the room's own transform, damages the first entity on the path (50, or
-    // 100 on an exposed weak point) and broadcasts S2C_ArrowHit (then S2C_EnemyDespawn for a kill). The client
-    // only supplies the aim direction. A puzzle torch struck before any entity stops the arrow instead: it is lit
-    // and S2C_TorchLit is broadcast.
+    // Ranged classes (bow, musket): rebuilds the shot from the room's own transform, damages the first entity on the
+    // path (game::RangedDamage: the class's own damage, kWeakPointDamage on an exposed weak point) and broadcasts S2C_ArrowHit (then S2C_EnemyDespawn for a kill). The client
+    // only supplies the aim direction. A puzzle torch struck before any entity stops a frost arrow instead
+    // (game::CanLightTorches; a musket ball flies through): it is lit and S2C_TorchLit is broadcast. A musket ball (game::CanHitDarts) that meets a whole dartboard first breaks it
+    // (S2C_DartGallery); arrows fly through the boards.
     void HandleFireArrow(const Connection& conn, std::span<const std::byte> packet);
     // A client reports a kill it saw. Checked against the room's own KillLedger (never trusted), answered with the
     // authoritative S2C_KillCount.
@@ -151,6 +160,9 @@ private:
 
 
     void TickEnemies(float dt);
+    // Starts the dart gallery when a player first stands in it, and runs its clock.
+    void TickDarts(float dt);
+    [[nodiscard]] ::net::S2C_DartGallery MakeDartState() const noexcept;
     template <::net::Packet T>
     void Broadcast(const T& packet) const noexcept;
 
@@ -158,6 +170,7 @@ private:
     std::array<RoomPlayer, kMaxPlayers> m_players{};
     game::enemy::EnemyPool m_enemies; // fixed pool; Type Object archetypes + FSM behaviour (Game/Enemy)
     game::TorchPuzzle m_torches;      // the map's puzzle torches (TorchPuzzle.h)
+    game::DartGallery m_darts;        // the map's dart gallery gimmick (DartGallery.h)
     std::array<HostEntry, kMaxTrackedHosts> m_hosts{};
     std::uint32_t m_nextPlayerId = 1;
     std::uint32_t m_tickIndex = 0;

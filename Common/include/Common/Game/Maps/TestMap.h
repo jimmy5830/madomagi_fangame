@@ -30,4 +30,13 @@ inline constexpr int kTestPortalQuarterTurns = 0;
 inline constexpr std::array<PortalSpot, 1> kTestPortals{{PortalBehindSpawn({0.0f, 0.0f, 0.0f}, kTestPortalQuarterTurns)}};
 inline constexpr std::array<WallBox, 2> kTestWalls = PortalPillars(kTestPortals[0], kTestPortalQuarterTurns);
 
+// Ribbon sticks (Ribbon.h): a zigzag out from the spawn toward the boss's end, each within RibbonTuning::kMaxRange of
+// the next, off the enemy spawn ring (12 m) and short of the boss's aggro radius (25 m from z = 36).
+inline constexpr std::array<StickSpot, 4> kTestSticks{{
+    {{5.0f, 0.0f, 7.0f}},
+    {{-8.0f, 5.0f, 10.0f}},
+    {{-15.0f, 8.0f, 3.0f}},
+    {{7.0f, 0.0f, -6.0f}},
+}};
+
 } // namespace game::maps

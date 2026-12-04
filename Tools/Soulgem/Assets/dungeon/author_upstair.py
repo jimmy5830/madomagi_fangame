@@ -20,7 +20,7 @@ Conventions (Blender space, metres, cooked with --pivot object --forward=-Y --sc
 first step's front edge, on the floor. The stair climbs toward Blender -Y (engine +Z after the cook), so in engine
 space it covers x in [-OUTER_HALF, OUTER_HALF], z in [0, DEPTH], and the pad lies in front of it at negative z.
 Every piece is a closed solid, so the cooked winding check (--strict) passes. Colors are sRGB hex / 255.
-The numbers marked "= author_rooms" are repeated in Maps/DungeonTest2/author_rooms.py (collision and exit pad).
+The numbers marked "= author_test2" are repeated in Maps/DungeonTest2/author_test2.py (collision and exit pad).
 
 The gate on the top landing is not part of this file: it is the dimension gate of author_portal.py (Portal.blend),
 which the engine stands on the landing against its back edge (DungeonProps, game::StairPortalOffset), so the very
@@ -37,15 +37,15 @@ from mathutils import Vector
 STEPS = 8
 RISE = 0.3
 RUN = 0.4
-DEPTH = 4.1           # = author_rooms STAIR_DEPTH: front of the first step to the back of the landing
+DEPTH = 4.1           # = author_test2 STAIR_DEPTH: front of the first step to the back of the landing
 HALF_WIDTH = 1.5      # walkable half width between the side walls
 WALL_THICKNESS = 0.3
-OUTER_HALF = HALF_WIDTH + WALL_THICKNESS + 0.05  # = author_rooms STAIR_HALF_WIDTH (newel posts stick out 5 cm)
+OUTER_HALF = HALF_WIDTH + WALL_THICKNESS + 0.05  # = author_test2 STAIR_HALF_WIDTH (newel posts stick out 5 cm)
 TOP = STEPS * RISE    # landing height
 RAIL = 0.9            # side wall height above the steps
-PAD_NEAR = 0.1        # = author_rooms PAD_NEAR: the pad starts this far in front of the first step ...
-PAD_FAR = 1.3         # = author_rooms PAD_FAR: ... and ends here
-PAD_HALF = 1.5        # = author_rooms PAD_HALF_WIDTH
+PAD_NEAR = 0.1        # = author_test2 PAD_NEAR: the pad starts this far in front of the first step ...
+PAD_FAR = 1.3         # = author_test2 PAD_FAR: ... and ends here
+PAD_HALF = 1.5        # = author_test2 PAD_HALF_WIDTH
 
 STONE = (0x6E / 255, 0x6C / 255, 0x72 / 255, 1.0)       # #6E6C72, the torch's stone
 STONE_DARK = (0x4A / 255, 0x49 / 255, 0x50 / 255, 1.0)  # #4A4950 side walls

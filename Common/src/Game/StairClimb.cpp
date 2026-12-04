@@ -81,4 +81,29 @@ StairClimbPose EvaluateStairClimb(const StairSpot& stair, const math::Vec3& star
     return {FromStair(stair, 0.0f, T::kLandingHeight, T::kArchZ), stair.yaw, StairClimbMotion::Idle};
 }
 
+StairClimbPose EvaluateStairwellArrival(const StairwellSpot& stairwell, float seconds) noexcept
+{
+    using W = StairwellTuning;
+    const StairSpot flight{stairwell.position, stairwell.yaw, {}, {}, 0};
+    float t = std::max(seconds, 0.0f);
+
+    const float approach = (T::kClimbStartZ - W::kStartZ) / T::kWalkSpeed;
+    if (t < approach)
+    {
+        const float z = W::kStartZ + T::kWalkSpeed * t;
+        return {FromStair(flight, 0.0f, 0.0f, z), stairwell.yaw, StairClimbMotion::Walk};
+    }
+    t -= approach;
+    const float climb = (T::kClimbEndZ - T::kClimbStartZ) / T::kClimbSpeed;
+    if (t < climb)
+    {
+        const float z = T::kClimbStartZ + T::kClimbSpeed * t;
+        return {FromStair(flight, 0.0f, FlightHeight(z), z), stairwell.yaw, StairClimbMotion::Climb};
+    }
+    t -= climb;
+    const float z = std::min(T::kClimbEndZ + T::kWalkSpeed * t, W::kWalkOutZ);
+    return {FromStair(flight, 0.0f, W::kDepth, z), stairwell.yaw,
+            z < W::kWalkOutZ ? StairClimbMotion::Walk : StairClimbMotion::Idle};
+}
+
 } // namespace game

@@ -46,8 +46,10 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
     const std::pair<MeshId, const std::filesystem::path*> cooked[] = {
         {MeshId::Player, &models.player},
         {MeshId::Player2, &models.player2},
+        {MeshId::Player3, &models.player3},
         {MeshId::Bow, &models.bow},
         {MeshId::Sabre, &models.sabre},
+        {MeshId::Musket, &models.musket},
         {MeshId::Arrow, &models.arrow},
         {MeshId::WalpurgisBody, &models.walpurgisBody},
         {MeshId::WalpurgisGear, &models.walpurgisGear}};
@@ -69,9 +71,12 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
     const std::pair<MeshId, const std::filesystem::path*> maps[] = {
         {MeshId::MapTest, &models.mapTest},
         {MeshId::MapDungeonTest2, &models.mapDungeonTest2},
+        {MeshId::MapDungeonTest3, &models.mapDungeonTest3},
         {MeshId::HitSparkBurst, &models.hitSparkBurst},
         {MeshId::HitSparkCore, &models.hitSparkCore},
         {MeshId::HitSparkRing, &models.hitSparkRing},
+        {MeshId::MusketSparkStar, &models.musketSparkStar},
+        {MeshId::MusketSparkRays, &models.musketSparkRays},
         {MeshId::WalpLaserBeam, &models.walpLaserBeam},
         {MeshId::WalpLaserCharge, &models.walpLaserCharge},
         {MeshId::WalpLaserMarker, &models.walpLaserMarker},
@@ -86,7 +91,10 @@ bool SceneRenderer::Initialize(GpuDevice& device, const std::filesystem::path& s
         {MeshId::UpstairGlow, &models.upstairGlow},
         {MeshId::UpstairSeal, &models.upstairSeal},
         {MeshId::PortalFrame, &models.portalFrame},
-        {MeshId::PortalVeil, &models.portalVeil}};
+        {MeshId::PortalVeil, &models.portalVeil},
+        {MeshId::RibbonBand, &models.ribbonBand},
+        {MeshId::RibbonCoil, &models.ribbonCoil},
+        {MeshId::Stick, &models.stick}};
     for (const auto& [id, path] : maps)
     {
         const auto slot = static_cast<std::size_t>(id);

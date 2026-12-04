@@ -6,6 +6,7 @@
 #include "Common/Core/LockFreeIndexStack.h"
 #include "Common/Core/SpscRingBuffer.h"
 #include "Common/Game/CombatClass.h"
+#include "Common/Game/DartGallery.h"
 #include "Common/Game/EnemyArchetype.h"
 #include "Common/Game/EnemyBolt.h"
 #include "Common/Game/EnemyFsm.h"
@@ -16,6 +17,7 @@
 #include "Common/Game/Projectile.h"
 #include "Common/Game/SimConfig.h"
 #include "Common/Game/Portal.h"
+#include "Common/Game/Ribbon.h"
 #include "Common/Game/StairClimb.h"
 #include "Common/Game/TorchPuzzle.h"
 #include "Common/Net/Packets.h"
@@ -268,11 +270,18 @@ void TestMapTables()
     CHECK(game::GetMap(game::MapId::Test).walls.size() == 2);
     CHECK(game::GetMap(game::MapId::Test).portals.size() == 1);
     CHECK(game::GetMap(game::MapId::DungeonTest2).portals.empty());
+    CHECK(game::GetMap(game::MapId::DungeonTest2).stairs.empty());          // left by the gate on the upper floor
+    CHECK(game::GetMap(game::MapId::DungeonTest2).exitGates.size() == 1);
+    CHECK(game::GetMap(game::MapId::DungeonTest2).dartGalleries.size() == 1);
+    CHECK(game::GetMap(game::MapId::DungeonTest2).sticks.size() == 1);
+    CHECK(game::GetMap(game::MapId::DungeonTest2).stairwells.size() == 1); // arrival from DungeonTest3
+    CHECK(game::GetMap(game::MapId::DungeonTest3).portals.empty());
+    CHECK(game::GetMap(game::MapId::DungeonTest3).sticks.size() == 1);
 
     const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
     CHECK(std::string_view(dungeon.name) == "DungeonTest2");
     CHECK(dungeon.enemySpawns.empty()); // the room test map starts empty
-    CHECK(dungeon.rooms.size() == 4);
+    CHECK(dungeon.rooms.size() == 8); // seven rooms + the hall's upper floor
     for (const game::MapDefinition& map : game::kMaps)
     {
         for (const game::WallBox& wall : map.walls)
@@ -281,10 +290,20 @@ void TestMapTables()
             CHECK(std::fabs(wall.min.x) <= game::MovementTuning::kArenaHalfExtent);
             CHECK(std::fabs(wall.max.z) <= game::MovementTuning::kArenaHalfExtent);
         }
-        // The player starts at the origin: never inside a wall, never pushed on the first tick.
+        // The player starts at the origin: never inside a wall, never pushed on the first tick, on the ground.
         const Vec3 start{0.0f, 0.0f, 0.0f};
         const Vec3 resolved = game::ResolveWalls(start, game::CharacterBounds::kRadius, map.walls);
         CHECK(test::Near(resolved.x, 0.0f) && test::Near(resolved.z, 0.0f));
+        CHECK(game::GroundHeight(start, map.walls) == 0.0f);
+        // Every exit stair and exit gate leads to another map.
+        for (const game::StairSpot& stair : map.stairs)
+        {
+            CHECK(game::IsValidMap(stair.exitMap) && &game::GetMap(static_cast<game::MapId>(stair.exitMap)) != &map);
+        }
+        for (const game::ExitGateSpot& gate : map.exitGates)
+        {
+            CHECK(game::IsValidMap(gate.exitMap) && &game::GetMap(static_cast<game::MapId>(gate.exitMap)) != &map);
+        }
     }
 }
 
@@ -316,7 +335,8 @@ void TestWallsPushPlayersOut()
 
 void TestDungeonRoomsAreWalledWithDoors()
 {
-    // The T: Start in the middle (origin), North / West / East beyond its three doors, each holding a torch.
+    // The 3 x 3 grid: South (origin) with SouthW / SouthE beside it, the Hall above it with West / East beside it, the
+    // Gallery above the hall. A door in the middle of every shared wall.
     const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
     const auto dt = static_cast<float>(game::kTickSeconds);
     constexpr float kSpeed = game::MovementTuning::kMoveSpeed;
@@ -332,27 +352,158 @@ void TestDungeonRoomsAreWalledWithDoors()
         const game::RoomArea* room = game::FindRoom(p, dungeon.rooms);
         return room != nullptr ? std::string_view(room->name) : std::string_view("(none)");
     };
-    CHECK(roomName({0.0f, 0.0f, 0.0f}) == "Start");
+    CHECK(roomName({0.0f, 0.0f, 0.0f}) == "South");
 
-    // Straight out of the middle through each door, into that room, up against its torch (a solid stand).
+    // Out of the middle through the side doors, into SouthE / SouthW, up against their torches (solid stands).
     const float torchStop = 14.0f - game::TorchTuning::kFootprintHalf - r;
     Vec3 p = walk({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
-    CHECK(roomName(p) == "East" && test::Near(p.x, torchStop, 1e-3f));
+    CHECK(roomName(p) == "SouthE" && test::Near(p.x, torchStop, 1e-3f));
     p = walk({0.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f});
-    CHECK(roomName(p) == "West" && test::Near(p.x, -torchStop, 1e-3f));
+    CHECK(roomName(p) == "SouthW" && test::Near(p.x, -torchStop, 1e-3f));
+    // North through the door into the hall, up against its upper floor (a wall below its top).
+    const game::RoomArea& upper = dungeon.rooms[0];
+    CHECK(std::string_view(upper.name) == "Upper");
     p = walk({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
-    CHECK(roomName(p) == "North" && test::Near(p.z, torchStop, 1e-3f));
-
-    // Beside the doors the walls are solid (their inner face at 6.75 m) ...
-    p = walk({0.0f, 0.0f, 4.0f}, {1.0f, 0.0f, 0.0f});
-    CHECK(roomName(p) == "Start" && test::Near(p.x, 6.75f - r));
-    p = walk({4.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
-    CHECK(roomName(p) == "Start" && test::Near(p.z, 6.75f - r));
-    // ... and so is every outside wall: the dungeon is sealed (Start's south wall, then East's far one).
-    p = walk({5.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
-    CHECK(roomName(p) == "Start" && test::Near(p.z, -6.75f + r));
+    CHECK(roomName(p) == "Hall" && test::Near(p.z, upper.min.z - r, 1e-3f));
+    // From the hall: east into East, whose gated torch is not solid (she crosses its spot) to its far wall ...
+    p = walk({0.0f, 0.0f, 9.0f}, {1.0f, 0.0f, 0.0f});
+    p = walk({p.x, 0.0f, 14.0f}, {1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "East" && test::Near(p.x, 20.75f - r, 1e-3f));
+    p = walk({-3.0f, 0.0f, 14.0f}, {-1.0f, 0.0f, 0.0f}); // beside the upper floor, through the west door
+    CHECK(roomName(p) == "West" && test::Near(p.x, -20.75f + r, 1e-3f));
+    // ... beside the upper floor up to the hall's north wall, and through its door into the gallery.
+    p = walk({4.5f, 0.0f, 9.0f}, {0.0f, 0.0f, 1.0f});
+    CHECK(roomName(p) == "Hall" && test::Near(p.z, 20.75f - r, 1e-3f));
+    p = walk({0.0f, 0.0f, 18.0f}, {0.0f, 0.0f, 1.0f});
+    CHECK(roomName(p) == "Gallery" && test::Near(p.z, 34.75f - r, 1e-3f));
+    // The upper floor is a wall even mid-jump (its top is 4 m up).
+    CHECK(game::ResolveWalls({0.0f, 1.0f, upper.min.z - 0.1f}, r, dungeon.walls).z <= upper.min.z - r + 1e-3f);
+    // Every outside wall is closed: the dungeon is sealed (South's, SouthE's, the gallery's).
+    p = walk({4.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
+    CHECK(roomName(p) == "South" && test::Near(p.z, -6.75f + r));
     p = walk({10.0f, 0.0f, 4.0f}, {1.0f, 0.0f, 0.0f});
-    CHECK(roomName(p) == "East" && test::Near(p.x, 20.75f - r));
+    CHECK(roomName(p) == "SouthE" && test::Near(p.x, 20.75f - r));
+    p = walk({0.0f, 0.0f, 28.0f}, {1.0f, 0.0f, 0.0f});
+    CHECK(roomName(p) == "Gallery" && test::Near(p.x, 6.75f - r));
+    // The stairwell's railing in South: walking south from the origin stops in front of it.
+    const game::StairwellSpot& well = dungeon.stairwells[0];
+    p = walk({well.position.x, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
+    CHECK(roomName(p) == "South" && p.z > -2.0f && p.z < 0.0f);
+}
+
+// DungeonTest2's South room: the stairwell up from DungeonTest3. She starts at the bottom of the pit, climbs out of
+// it toward the door and stops on the floor, clear of its railing and of every wall.
+void TestStairwellArrivalClimbsOutOfThePit()
+{
+    using T = game::StairClimbTuning;
+    using W = game::StairwellTuning;
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    const game::StairwellSpot& well = dungeon.stairwells[0];
+    CHECK(test::Near(well.position.y, -W::kDepth));
+    const Vec3 up{std::sin(well.yaw), 0.0f, std::cos(well.yaw)};
+
+    game::StairClimbPose pose = game::EvaluateStairwellArrival(well, 0.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Walk && test::Near(pose.feet.y, -W::kDepth));
+    CHECK(test::Near(math::Dot(pose.feet - well.position, up), W::kStartZ));
+    // On the flight: the climb clip, rising, below the floor until the top.
+    const float approach = (T::kClimbStartZ - W::kStartZ) / T::kWalkSpeed;
+    pose = game::EvaluateStairwellArrival(well, approach + 0.5f * T::kClimbEndZ / T::kClimbSpeed);
+    CHECK(pose.motion == game::StairClimbMotion::Climb && pose.feet.y < 0.0f && pose.feet.y > -W::kDepth);
+    // Out: on the floor (y 0) past the opening, in the South room, nothing pushes her.
+    pose = game::EvaluateStairwellArrival(well, W::ArrivalSeconds() + 1.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Idle && test::Near(pose.feet.y, 0.0f, 1e-4f));
+    CHECK(test::Near(math::Dot(pose.feet - well.position, up), W::kWalkOutZ, 1e-3f));
+    const game::RoomArea* room = game::FindRoom(pose.feet, dungeon.rooms);
+    CHECK(room != nullptr && std::string_view(room->name) == "South");
+    const Vec3 resolved = game::ResolveWalls(pose.feet, game::CharacterBounds::kRadius, dungeon.walls);
+    CHECK(test::Near(resolved.x, pose.feet.x) && test::Near(resolved.z, pose.feet.z));
+    CHECK(game::GroundHeight(pose.feet, dungeon.walls) == 0.0f);
+    // Just before the end she is still walking.
+    CHECK(game::EvaluateStairwellArrival(well, W::ArrivalSeconds() - 0.05f).motion == game::StairClimbMotion::Walk);
+}
+
+// DungeonTest3: up to the upper floor only by Mami's ribbon, then its open stair leads to DungeonTest2.
+void TestDungeonTest3UpperFloorByRibbon()
+{
+    using Tuning = game::RibbonTuning;
+    const game::MapDefinition& map = game::GetMap(game::MapId::DungeonTest3);
+    const auto dt = static_cast<float>(game::kTickSeconds);
+    constexpr float r = game::CharacterBounds::kRadius;
+    const game::RoomArea* upper = &map.rooms[0];
+    CHECK(std::string_view(upper->name) == "Upper");
+    const float floorY = upper->min.y;
+    CHECK(floorY > 1.5f * game::MovementTuning::kJumpSpeed * game::MovementTuning::kJumpSpeed /
+                       (2.0f * game::MovementTuning::kGravity)); // out of a jump's reach
+
+    // Walking into it from the hall: a wall, even mid-jump.
+    Vec3 p{0.0f, 0.0f, 0.75f};
+    for (int i = 0; i < 600; ++i)
+    {
+        p = game::ResolveWalls(p + Vec3{1.0f, 0.0f, 0.0f} * (game::MovementTuning::kMoveSpeed * dt), r, map.walls);
+    }
+    CHECK(test::Near(p.x, upper->min.x - r));
+    CHECK(game::ResolveWalls({upper->min.x + 0.1f, 1.0f, 0.75f}, r, map.walls).x < upper->min.x);
+
+    // From the spawn, aimed at the stick: caught (the edge does not hide it), pulled up onto the upper floor without
+    // passing through its edge.
+    const game::StickSpot& stick = map.sticks[0];
+    const Vec3 hand{0.2f, 1.35f, 0.0f};
+    const Vec3 eye{-0.5f, 1.8f, 0.0f};
+    const Vec3 aimAt = stick.position + Vec3{0.0f, 2.5f, 0.0f};
+    const auto target = game::FindRibbonTarget(eye, math::Normalize(aimAt - eye), hand, map.sticks, map.walls);
+    CHECK(target.has_value());
+    if (target)
+    {
+        const game::RibbonPull pull = game::MakeRibbonPull({0.0f, 0.0f, 0.0f}, stick, target->wrapPoint);
+        CHECK(pull.lead > 0.0f && pull.end.y >= floorY);
+        for (float u = 0.0f; u <= 1.0f; u += 0.01f)
+        {
+            const Vec3 feet = game::EvaluateRibbonPull(pull, u * pull.seconds);
+            const bool overUpper = feet.x > upper->min.x - r && feet.z > upper->min.z - r && feet.z < upper->max.z + r;
+            CHECK(!overUpper || feet.y >= floorY - 1e-3f);
+        }
+        // Let go at the end: she lands on the upper floor and stands there.
+        Vec3 feet = game::EvaluateRibbonPull(pull, pull.seconds);
+        CHECK(game::FindRoom(feet, map.rooms) == upper);
+        float vy = 0.0f;
+        for (int i = 0; i < 120; ++i)
+        {
+            game::StepVertical(feet.y, vy, false, dt, game::GroundHeight(feet, map.walls));
+        }
+        CHECK(test::Near(feet.y, floorY) && game::IsGrounded(feet.y, vy, game::GroundHeight(feet, map.walls)));
+        // A low wrap still ends her on its floor, not inside it.
+        CHECK(game::MakeRibbonPull({0.0f, 0.0f, 0.0f}, stick, stick.position + Vec3{0.0f, Tuning::kWrapMinHeight, 0.0f})
+                  .end.y >= floorY);
+    }
+    // Pressed against the edge from below, the edge hides the stick.
+    CHECK(!game::FindRibbonTarget({upper->min.x - 0.9f, 1.8f, 0.75f},
+                                  math::Normalize(stick.position + Vec3{0.0f, 2.0f, 0.0f} - Vec3{upper->min.x - 0.9f, 1.8f, 0.75f}),
+                                  {upper->min.x - 0.5f, 1.35f, 0.75f}, map.sticks, map.walls));
+
+    // Walking off its west edge: the floor runs out and she falls back to the hall.
+    Vec3 feet{upper->min.x + 1.0f, floorY, 0.75f};
+    float vy = 0.0f;
+    for (int i = 0; i < 180; ++i)
+    {
+        feet.x -= game::MovementTuning::kWalkSpeed * dt;
+        feet = game::ResolveWalls(feet, r, map.walls);
+        game::StepVertical(feet.y, vy, false, dt, game::GroundHeight(feet, map.walls));
+    }
+    CHECK(feet.y == 0.0f && feet.x < upper->min.x);
+
+    // The stair stands on the upper floor, open from the start (no torches), and leads to DungeonTest2.
+    CHECK(map.torches.empty() && map.stairs.size() == 1);
+    const game::StairSpot& stair = map.stairs[0];
+    CHECK(stair.exitMap == static_cast<std::uint8_t>(game::MapId::DungeonTest2));
+    CHECK(test::Near(stair.position.y, floorY));
+    const Vec3 padCentre{(stair.padMin.x + stair.padMax.x) * 0.5f, floorY, (stair.padMin.z + stair.padMax.z) * 0.5f};
+    CHECK(game::OnExitPad(stair, padCentre) && game::FindRoom(padCentre, map.rooms) == upper);
+    const Vec3 standing = game::ResolveWalls(padCentre, r, map.walls);
+    CHECK(test::Near(standing.x, padCentre.x) && test::Near(standing.z, padCentre.z));
+    CHECK(test::Near(game::GroundHeight(padCentre, map.walls), floorY));
+    // Its climb ends on the landing, the stair's height above the upper floor.
+    const game::StairClimbPose top = game::EvaluateStairClimb(stair, padCentre, 60.0f);
+    CHECK(test::Near(top.feet.y, floorY + game::StairClimbTuning::kLandingHeight));
 }
 
 // Arrows stop at walls: a torch behind one cannot be lit, the same torch seen through its door can.
@@ -366,29 +517,29 @@ void TestArrowsStopAtDungeonWalls()
     CHECK(collision::SweptSphereVsAabb(ray, 0.1f, {-1.0f, 0.0f, -1.0f}, {1.0f, 2.0f, 1.0f}, sweep) && sweep.t == 0.0f);
 
     const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
-    const game::TorchSpot& north = dungeon.torches[0];
-    CHECK(test::Near(north.position.x, 0.0f) && test::Near(north.position.z, 14.0f));
-    const collision::Capsule volume = game::TorchHitVolume(north);
+    const game::TorchSpot& east = dungeon.torches[1]; // SouthE
+    CHECK(test::Near(east.position.x, 14.0f) && test::Near(east.position.z, 0.0f));
+    const collision::Capsule volume = game::TorchHitVolume(east);
     const auto torchPath = std::span<const collision::Capsule>(&volume, 1);
     const auto aimFrom = [&](const Vec3& feet) {
-        return math::Normalize(game::TorchFlamePosition(north) -
+        return math::Normalize(game::TorchFlamePosition(east) -
                                (feet + Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f}));
     };
 
-    // From the middle of Start: straight through the north door, the torch comes before any wall.
+    // From the middle of South: straight through the east door, the torch comes before any wall.
     Vec3 feet{0.0f, 0.0f, 0.0f};
     auto torch = combat::ValidateArrowStatic(feet, aimFrom(feet), torchPath);
     auto wall = combat::ValidateArrowWalls(feet, aimFrom(feet), dungeon.walls);
     CHECK(torch.has_value() && torch && combat::BeforeWall(torch->timeOfImpact, wall));
-    // From (4, 0, 0) the line to it crosses z = 7 at x = 2, beside the door: the wall takes the arrow first.
-    feet = {4.0f, 0.0f, 0.0f};
+    // From (0, 0, 4) the line to it crosses x = 7 at z = 2, beside the door: the wall takes the arrow first.
+    feet = {0.0f, 0.0f, 4.0f};
     torch = combat::ValidateArrowStatic(feet, aimFrom(feet), torchPath);
     wall = combat::ValidateArrowWalls(feet, aimFrom(feet), dungeon.walls);
     CHECK(torch.has_value() && wall.has_value());
     if (torch && wall)
     {
         CHECK(!combat::BeforeWall(torch->timeOfImpact, wall));
-        CHECK(test::Near(wall->impactPosition.z, 6.75f - game::FrostArcherTuning::kArrowRadius, 1e-2f));
+        CHECK(test::Near(wall->impactPosition.x, 6.75f - game::FrostArcherTuning::kArrowRadius, 1e-2f));
     }
 }
 
@@ -444,35 +595,195 @@ void TestArrowLightsTheFirstTorchOnItsPath()
     CHECK(!game::OnExitPad(stair, {0.5f, 1.0f, -1.5f})); // jumping over it
 }
 
-void TestDungeonTorchesAndStairAreReachableAndSolid()
+void TestDungeonTorchesGatedAndSolid()
 {
     const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
-    CHECK(dungeon.torches.size() == 3 && dungeon.torches.size() <= game::TorchPuzzle::kMaxTorches);
-    CHECK(dungeon.stairs.size() == 1);
-    // Every torch stands inside a room, and its stand is solid: a player is pushed out of it.
+    CHECK(dungeon.torches.size() == 4 && dungeon.torches.size() <= game::TorchPuzzle::kMaxTorches);
+    std::size_t gated = 0;
     for (const game::TorchSpot& torch : dungeon.torches)
     {
+        // Every torch stands inside a room; the ungated stands are solid, the gated ones are not (no wall box).
         CHECK(game::FindRoom(torch.position, dungeon.rooms) != nullptr);
         const Vec3 pushed = game::ResolveWalls(torch.position + Vec3{0.1f, 0.0f, 0.0f},
                                                game::CharacterBounds::kRadius, dungeon.walls);
-        CHECK(std::fabs(pushed.x - torch.position.x) >= game::TorchTuning::kFootprintHalf);
+        if (torch.gated != 0)
+        {
+            ++gated;
+            CHECK(test::Near(pushed.x, torch.position.x + 0.1f));
+        }
+        else
+        {
+            CHECK(std::fabs(pushed.x - torch.position.x) >= game::TorchTuning::kFootprintHalf);
+        }
     }
-    // The stair's pad is free floor in a room (a player standing on its middle is not pushed), and leads to a map.
-    const game::StairSpot& stair = dungeon.stairs[0];
-    CHECK(game::IsValidMap(stair.exitMap));
-    const Vec3 padCentre{(stair.padMin.x + stair.padMax.x) * 0.5f, 0.0f, (stair.padMin.z + stair.padMax.z) * 0.5f};
-    CHECK(game::OnExitPad(stair, padCentre));
-    CHECK(game::FindRoom(padCentre, dungeon.rooms) != nullptr);
-    const Vec3 standing = game::ResolveWalls(padCentre, game::CharacterBounds::kRadius, dungeon.walls);
-    CHECK(test::Near(standing.x, padCentre.x) && test::Near(standing.z, padCentre.z));
-    // The steps themselves are solid: walking up the climb direction from the pad stops before the stair.
-    const Vec3 climb{std::sin(stair.yaw), 0.0f, std::cos(stair.yaw)};
-    Vec3 p = padCentre;
-    for (int i = 0; i < 120; ++i)
+    CHECK(gated == 2);
+
+    // The puzzle: gated torches are absent (no hit volume, cannot be lit) until Unlock(); Solved() wants all four.
+    game::TorchPuzzle puzzle;
+    puzzle.Load(dungeon.torches);
+    CHECK(puzzle.TorchCount() == 4 && puzzle.HasGated() && !puzzle.Unlocked());
+    CHECK(puzzle.IsPresent(0) && puzzle.IsPresent(1) && !puzzle.IsPresent(2) && !puzzle.IsPresent(3));
+    std::array<collision::Capsule, game::TorchPuzzle::kMaxTorches> volumes{};
+    std::array<std::uint8_t, game::TorchPuzzle::kMaxTorches> indices{};
+    CHECK(puzzle.CollectHitVolumes(volumes, indices) == 2 && indices[0] == 0 && indices[1] == 1);
+    CHECK(!puzzle.Light(2));
+    puzzle.SetLitMask(0xFF); // a room mask never lights an absent torch
+    CHECK(puzzle.LitMask() == 0b0011 && !puzzle.Solved());
+    CHECK(puzzle.Unlock() && !puzzle.Unlock());
+    CHECK(puzzle.CollectHitVolumes(volumes, indices) == 4 && indices[2] == 2 && indices[3] == 3);
+    CHECK(puzzle.Light(2) && !puzzle.Solved() && puzzle.Light(3) && puzzle.Solved());
+    puzzle.Load(dungeon.torches); // reloading the map gates them again
+    CHECK(!puzzle.IsPresent(2) && puzzle.LitMask() == 0);
+}
+
+// The hall's upper floor: only Mami's ribbon gets her up; the exit gate on it, in front of the stick, leads to Test.
+void TestDungeonTest2HallUpperFloorAndGate()
+{
+    const game::MapDefinition& map = game::GetMap(game::MapId::DungeonTest2);
+    const auto dt = static_cast<float>(game::kTickSeconds);
+    constexpr float r = game::CharacterBounds::kRadius;
+    const game::RoomArea& upper = map.rooms[0];
+    const float floorY = upper.min.y;
+    CHECK(floorY > 1.5f * game::MovementTuning::kJumpSpeed * game::MovementTuning::kJumpSpeed /
+                       (2.0f * game::MovementTuning::kGravity)); // out of a jump's reach
+
+    // From just inside the hall's south door, aimed at the stick: caught over the edge, pulled up onto the floor.
+    const game::StickSpot& stick = map.sticks[0];
+    CHECK(test::Near(stick.position.y, floorY) && game::FindRoom(stick.position, map.rooms) == &upper);
+    const Vec3 feet0{0.0f, 0.0f, 7.6f};
+    const Vec3 hand{0.2f, 1.35f, 7.6f};
+    const Vec3 eye{0.0f, 1.8f, 7.0f};
+    const Vec3 aimAt = stick.position + Vec3{0.0f, 3.0f, 0.0f};
+    const auto target = game::FindRibbonTarget(eye, math::Normalize(aimAt - eye), hand, map.sticks, map.walls);
+    CHECK(target.has_value());
+    if (target)
     {
-        p = game::ResolveWalls(p + climb * 0.1f, game::CharacterBounds::kRadius, dungeon.walls);
+        const game::RibbonPull pull = game::MakeRibbonPull(feet0, stick, target->wrapPoint);
+        CHECK(pull.lead > 0.0f && pull.end.y >= floorY);
+        for (float u = 0.0f; u <= 1.0f; u += 0.01f)
+        {
+            const Vec3 feet = game::EvaluateRibbonPull(pull, u * pull.seconds);
+            const bool over = feet.x > upper.min.x - r && feet.x < upper.max.x + r && feet.z > upper.min.z - r &&
+                              feet.z < upper.max.z + r;
+            CHECK(!over || feet.y >= floorY - 1e-3f);
+        }
+        Vec3 feet = game::EvaluateRibbonPull(pull, pull.seconds);
+        CHECK(game::FindRoom(feet, map.rooms) == &upper);
+        float vy = 0.0f;
+        for (int i = 0; i < 120; ++i)
+        {
+            game::StepVertical(feet.y, vy, false, dt, game::GroundHeight(feet, map.walls));
+        }
+        CHECK(test::Near(feet.y, floorY));
     }
-    CHECK(math::Dot(p - stair.position, climb) < 0.0f);
+
+    // The gate: on the upper floor north of the stick, its pillars solid, its opening free floor.
+    const game::ExitGateSpot& gate = map.exitGates[0];
+    CHECK(gate.exitMap == static_cast<std::uint8_t>(game::MapId::Test));
+    CHECK(test::Near(gate.position.y, floorY) && gate.position.z > stick.position.z);
+    CHECK(game::FindRoom(gate.position, map.rooms) == &upper);
+    const Vec3 standing = game::ResolveWalls(gate.position, r, map.walls);
+    CHECK(test::Near(standing.x, gate.position.x) && test::Near(standing.z, gate.position.z));
+    CHECK(test::Near(game::GroundHeight(gate.position, map.walls), floorY));
+    const Vec3 inStone{gate.position.x + 1.3f, floorY, gate.position.z};
+    const Vec3 pushed = game::ResolveWalls(inStone, r, map.walls);
+    CHECK(!(test::Near(pushed.x, inStone.x) && test::Near(pushed.z, inStone.z)));
+    // Stepping into its opening triggers it; beside it, past it, or on the hall floor below it does not.
+    CHECK(game::InExitGate(gate, gate.position));
+    CHECK(game::InExitGate(gate, gate.position + Vec3{0.0f, 0.0f, -0.4f}));
+    CHECK(!game::InExitGate(gate, gate.position + Vec3{0.0f, 0.0f, -1.0f}));
+    CHECK(!game::InExitGate(gate, gate.position + Vec3{1.2f, 0.0f, 0.0f}));
+    CHECK(!game::InExitGate(gate, {gate.position.x, 0.0f, gate.position.z}));
+
+    // The walk through it: from the stick's side on through the veil, still over the upper floor at the end.
+    const Vec3 start = gate.position + Vec3{0.0f, 0.0f, -0.4f};
+    const float seconds = game::GateEntrySeconds(gate, start);
+    game::StairClimbPose pose = game::EvaluateGateEntry(gate, start, 0.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Walk && test::Near(pose.feet.z, start.z) && test::Near(pose.yaw, 0.0f));
+    pose = game::EvaluateGateEntry(gate, start, seconds + 1.0f);
+    CHECK(pose.motion == game::StairClimbMotion::Idle && pose.feet.z > gate.position.z + 0.5f);
+    CHECK(game::FindRoom(pose.feet, map.rooms) == &upper && test::Near(pose.feet.y, floorY));
+    // From the far side she walks the other way.
+    CHECK(test::Near(std::fabs(game::EvaluateGateEntry(gate, gate.position + Vec3{0.0f, 0.0f, 0.3f}, 0.0f).yaw),
+                     math::kPi, 1e-4f));
+}
+
+// ----- Dart gallery ----------------------------------------------------------
+void TestDartGalleryStartsMovesAndClears()
+{
+    CHECK(game::CanHitDarts(game::ClassType::MusketGunner));
+    CHECK(!game::CanHitDarts(game::ClassType::FrostArcher) && !game::CanHitDarts(game::ClassType::LightningSwordsman));
+    // Each ranged class deals its own damage on a body; an exposed weak point costs the same from either.
+    CHECK(game::RangedDamage(game::ClassType::FrostArcher, false) == game::FrostArcherTuning::kDamage);
+    CHECK(game::RangedDamage(game::ClassType::MusketGunner, false) == game::MusketTuning::kDamage);
+    CHECK(game::MusketTuning::kDamage == 100);
+    CHECK(game::RangedDamage(game::ClassType::MusketGunner, true) == game::FrostArcherTuning::kWeakPointDamage);
+    CHECK(game::CanLightTorches(game::ClassType::FrostArcher));
+    CHECK(!game::CanLightTorches(game::ClassType::MusketGunner) &&
+          !game::CanLightTorches(game::ClassType::LightningSwordsman));
+
+    game::DartGallery darts;
+    darts.Load({});
+    CHECK(darts.GetState() == game::DartGallery::State::Absent && !darts.TryStart({0.0f, 0.0f, 0.0f}));
+
+    const game::MapDefinition& map = game::GetMap(game::MapId::DungeonTest2);
+    const game::DartGallerySpot& spot = map.dartGalleries[0];
+    const game::RoomArea* gallery = game::FindRoom(spot.centre, map.rooms);
+    CHECK(gallery != nullptr && std::string_view(gallery->name) == "Gallery");
+    darts.Load(map.dartGalleries);
+    CHECK(darts.GetState() == game::DartGallery::State::Waiting);
+    std::array<collision::Capsule, game::DartGallery::kCount> volumes{};
+    std::array<std::uint8_t, game::DartGallery::kCount> indices{};
+    CHECK(darts.CollectHitVolumes(volumes, indices) == 0); // no boards before the run
+    CHECK(!darts.Hit(0));
+    CHECK(!darts.TryStart({0.0f, 0.0f, 14.0f}));                  // the hall: not yet
+    CHECK(darts.TryStart({0.0f, 0.0f, gallery->min.z + 0.3f}));  // just in through the door
+    CHECK(!darts.TryStart(spot.centre) && darts.Running());
+
+    // The boards fly inside the room (clear of its walls, under its 4 m ceiling) and move.
+    constexpr float kR = game::DartTuning::kBoardRadius;
+    for (float t = 0.0f; t < 60.0f; t += 0.37f)
+    {
+        for (std::size_t i = 0; i < game::DartGallery::kCount; ++i)
+        {
+            const Vec3 p = game::DartPositionAt(spot, i, t);
+            CHECK(p.x - kR > gallery->min.x && p.x + kR < gallery->max.x && p.z - kR > gallery->min.z &&
+                  p.z + kR < gallery->max.z && p.y - kR > 0.3f && p.y + kR < gallery->max.y);
+        }
+    }
+    const Vec3 before = darts.Position(0);
+    darts.Tick(0.5f);
+    CHECK(test::Near(darts.Seconds(), 0.5f) && math::Length(darts.Position(0) - before) > 0.2f);
+
+    // Broken one by one: each once, the last clears the gallery.
+    CHECK(darts.CollectHitVolumes(volumes, indices) == 5);
+    CHECK(darts.Hit(3) && !darts.Hit(3) && !darts.Hit(5));
+    CHECK(darts.CollectHitVolumes(volumes, indices) == 4 && indices[3] == 4);
+    for (std::size_t i = 0; i < game::DartGallery::kCount; ++i)
+    {
+        (void)darts.Hit(i);
+    }
+    CHECK(darts.Cleared() && darts.HitCount() == 5 && darts.CollectHitVolumes(volumes, indices) == 0);
+    const float clock = darts.Seconds();
+    darts.Tick(1.0f); // a cleared gallery's clock stops
+    CHECK(darts.Seconds() == clock);
+
+    // A shot straight at a board from the door breaks it (the shared static validation).
+    darts.Load(map.dartGalleries);
+    (void)darts.TryStart(spot.centre);
+    darts.Tick(2.0f);
+    const std::size_t count = darts.CollectHitVolumes(volumes, indices);
+    const Vec3 feet{0.0f, 0.0f, gallery->min.z + 0.5f};
+    const Vec3 muzzle = feet + Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f};
+    const auto hit = combat::ValidateArrowStatic(feet, math::Normalize(darts.Position(4) - muzzle),
+                                                 std::span<const collision::Capsule>(volumes.data(), count));
+    CHECK(hit.has_value());
+
+    // Adopt (client): a stray state on a map without a gallery changes nothing.
+    game::DartGallery none;
+    none.Load({});
+    none.Adopt(game::DartGallery::State::Cleared, 0xFF, 3.0f);
+    CHECK(none.GetState() == game::DartGallery::State::Absent);
 }
 
 // The exit stair's climb path: walk to the flight's foot, up it with the root riding the treads (one step per half
@@ -482,9 +793,9 @@ void TestStairClimbFollowsTheFlight()
     using T = game::StairClimbTuning;
     CHECK(test::Near(T::kClimbSpeed * T::kClimbCycleSeconds, 2.0f * T::kRun)); // two steps per clip cycle
 
-    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest2);
+    const game::MapDefinition& dungeon = game::GetMap(game::MapId::DungeonTest3); // on its upper floor
     const game::StairSpot& stair = dungeon.stairs[0];
-    const Vec3 start{0.8f, 0.0f, (stair.padMin.z + stair.padMax.z) * 0.5f}; // on the pad, off centre
+    const Vec3 start{(stair.padMin.x + stair.padMax.x) * 0.5f, stair.position.y, stair.position.z + 0.8f}; // on the pad, off centre
     const game::StairClimbTimes times = game::StairClimbTimesFrom(stair, start);
     CHECK(times.approach > 0.0f && test::Near(times.climb, T::kClimbEndZ / T::kClimbSpeed));
 
@@ -499,16 +810,77 @@ void TestStairClimbFollowsTheFlight()
         pose = game::EvaluateStairClimb(stair, start, times.approach + u * times.climb);
         const float along = math::Dot(pose.feet - stair.position, up);
         CHECK(pose.motion == game::StairClimbMotion::Climb && test::Near(along, T::kClimbEndZ * u, 1e-3f));
-        CHECK(test::Near(pose.feet.y, std::min(along * T::kRise / T::kRun + T::kRootLift, T::kLandingHeight), 1e-3f));
-        CHECK(test::Near(pose.feet.x, stair.position.x, 1e-3f) && test::Near(pose.yaw, stair.yaw));
+        CHECK(test::Near(pose.feet.y - stair.position.y,
+                         std::min(along * T::kRise / T::kRun + T::kRootLift, T::kLandingHeight), 1e-3f));
+        CHECK(test::Near(pose.feet.z, stair.position.z, 1e-3f) && test::Near(pose.yaw, stair.yaw));
     }
 
-    // Arrived: on the landing in the arch, still inside the Start room (the arch stands against its south wall).
+    // Arrived: on the landing in the arch, still over the upper floor (the arch stands against the east wall).
     pose = game::EvaluateStairClimb(stair, start, times.Total() + 5.0f);
-    CHECK(pose.motion == game::StairClimbMotion::Idle && test::Near(pose.feet.y, T::kLandingHeight));
+    CHECK(pose.motion == game::StairClimbMotion::Idle && test::Near(pose.feet.y - stair.position.y, T::kLandingHeight));
     CHECK(test::Near(math::Dot(pose.feet - stair.position, up), T::kArchZ, 1e-3f));
     const game::RoomArea* room = game::FindRoom(pose.feet, dungeon.rooms);
-    CHECK(room != nullptr && std::string_view(room->name) == "Start");
+    CHECK(room != nullptr && std::string_view(room->name) == "Upper");
+}
+
+// ----- Ribbon (Mami) ---------------------------------------------------------
+void TestRibbonTargetsTheStickInView()
+{
+    using Tuning = game::RibbonTuning;
+    const std::array<game::StickSpot, 2> sticks{{{{0.0f, 0.0f, 10.0f}}, {{6.0f, 0.0f, 10.0f}}}};
+    const Vec3 eye{0.0f, 1.5f, 0.0f};
+    const Vec3 hand{0.3f, 1.3f, 0.2f};
+
+    // Straight at the first stick: caught, wrapped on its axis at the ray's height.
+    auto target = game::FindRibbonTarget(eye, {0.0f, 0.0f, 1.0f}, hand, sticks, {});
+    CHECK(target.has_value() && target->stick == 0);
+    CHECK(target.has_value() && test::Near(target->wrapPoint.x, 0.0f) && test::Near(target->wrapPoint.z, 10.0f));
+    CHECK(target.has_value() && test::Near(target->wrapPoint.y, 1.5f));
+    // A little beside it still catches it (aim tolerance); looking down at its foot wraps no lower than the minimum.
+    target = game::FindRibbonTarget(eye, math::Normalize(Vec3{0.05f, -0.08f, 1.0f}), hand, sticks, {});
+    CHECK(target.has_value() && target->stick == 0);
+    CHECK(target.has_value() && target->wrapPoint.y >= Tuning::kWrapMinHeight - 1e-3f);
+    // Between the two sticks, far from both: nothing.
+    CHECK(!game::FindRibbonTarget(eye, math::Normalize(Vec3{0.3f, 0.0f, 1.0f}), hand, sticks, {}).has_value());
+    // Out of range.
+    const std::array<game::StickSpot, 1> far{{{{0.0f, 0.0f, Tuning::kMaxRange + 2.0f}}}};
+    CHECK(!game::FindRibbonTarget(eye, {0.0f, 0.0f, 1.0f}, hand, far, {}).has_value());
+    // Behind a wall.
+    const std::array<game::WallBox, 1> wall{{{{-2.0f, 0.0f, 5.0f}, {2.0f, 4.0f, 5.5f}}}};
+    CHECK(!game::FindRibbonTarget(eye, {0.0f, 0.0f, 1.0f}, hand, sticks, wall).has_value());
+}
+
+void TestRibbonPullEndsBesideTheStick()
+{
+    using Tuning = game::RibbonTuning;
+    const game::StickSpot stick{{0.0f, 0.0f, 10.0f}};
+    const Vec3 feet{0.0f, 0.0f, 0.0f};
+    const Vec3 wrap{0.0f, 3.0f, 10.0f};
+    const game::RibbonPull pull = game::MakeRibbonPull(feet, stick, wrap);
+    // Starts where she stands, ends on her side of the stick, under the wrap point.
+    const Vec3 start = game::EvaluateRibbonPull(pull, 0.0f);
+    CHECK(test::Near(start.x, 0.0f) && test::Near(start.y, 0.0f) && test::Near(start.z, 0.0f));
+    const Vec3 end = game::EvaluateRibbonPull(pull, pull.seconds + 1.0f);
+    CHECK(test::Near(end.z, 10.0f - Tuning::kStopDistance) && test::Near(end.x, 0.0f));
+    CHECK(test::Near(end.y, 3.0f - Tuning::kHangBelowWrap));
+    // Flies above the straight line midway, never below the floor.
+    const Vec3 mid = game::EvaluateRibbonPull(pull, pull.seconds * 0.5f);
+    CHECK(mid.y > 0.5f * (start.y + end.y));
+    CHECK(pull.seconds >= Tuning::kMinPullSeconds);
+    // A wrap low on the stick never ends her under the floor.
+    CHECK(game::MakeRibbonPull(feet, stick, {0.0f, 1.2f, 10.0f}).end.y == 0.0f);
+
+    // Every map's sticks stand inside the arena, clear of its walls.
+    for (const game::MapDefinition& map : game::kMaps)
+    {
+        for (const game::StickSpot& spot : map.sticks)
+        {
+            CHECK(std::fabs(spot.position.x) < game::MovementTuning::kArenaHalfExtent);
+            CHECK(std::fabs(spot.position.z) < game::MovementTuning::kArenaHalfExtent);
+            const Vec3 resolved = game::ResolveWalls(spot.position, Tuning::kStopDistance, map.walls);
+            CHECK(test::Near(resolved.x, spot.position.x) && test::Near(resolved.z, spot.position.z));
+        }
+    }
 }
 
 void TestPortalArrivalWalksOutOfTheGate()
@@ -935,13 +1307,15 @@ void TestBossLaserChargesLocksAndFiresOnce()
 }
 
 // After every beam the spent orb is a weak point for kExposedTicks, and only then: an arrow aimed at it reports
-// weakPoint (100 damage), one aimed at her body does not (50). Three weak point hits kill her (300 hp).
+// weakPoint (kWeakPointDamage, 350), one aimed at her body does not (kDamage, 70). After a body arrow, three weak point
+// hits kill her (1000 hp).
 void TestBossWeakPointExposedAfterBeam()
 {
     using Tuning = game::BossLaserTuning;
     using P = game::EnemyAttackPhase;
-    CHECK(game::GetArchetype(game::EnemyArchetypeId::Walpurgis).maxHp == 300);
-    CHECK(game::FrostArcherTuning::kDamage == 50 && game::FrostArcherTuning::kWeakPointDamage == 100);
+    const std::uint16_t bossMaxHp = game::GetArchetype(game::EnemyArchetypeId::Walpurgis).maxHp;
+    CHECK(bossMaxHp == 1000);
+    CHECK(game::FrostArcherTuning::kDamage == 70 && game::FrostArcherTuning::kWeakPointDamage == 350);
 
     en::EnemyPool pool;
     en::Enemy* boss = pool.Spawn(game::EnemyArchetypeId::Walpurgis, {0.0f, 0.0f, 0.0f}, 0.0f);
@@ -992,12 +1366,14 @@ void TestBossWeakPointExposedAfterBeam()
     const auto closed = shootAt(orb());
     CHECK(!closed || !closed->weakPoint);
 
-    // 300 hp: a body arrow takes 50, then 100 per weak point hit.
+    // 1000 hp: a body arrow takes 70 (930 left), then 350 per weak point hit: 580, 230, dead.
     const std::uint32_t id = boss->entityId;
     CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kDamage, tick) == en::DamageResult::Damaged);
-    CHECK(boss->hp == 250);
+    CHECK(boss->hp == bossMaxHp - game::FrostArcherTuning::kDamage);
     CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Damaged);
+    CHECK(boss->hp == 580);
     CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Damaged);
+    CHECK(boss->hp == 230);
     CHECK(pool.ApplyDamage(id, game::FrostArcherTuning::kWeakPointDamage, tick) == en::DamageResult::Killed);
     CHECK(!boss->IsAlive() && boss->attackPhase == P::None);
 }
@@ -1345,6 +1721,22 @@ void TestJumpArc()
 
     // Grounded again, so the next press jumps.
     CHECK(game::StepVertical(y, vy, true, dt));
+
+    // On a raised floor: a box she stands above is ground (snapping within kGroundSnap), one above her is not.
+    const std::array<game::WallBox, 1> block{{{{0.0f, 0.0f, 0.0f}, {2.0f, 3.0f, 2.0f}}}};
+    CHECK(test::Near(game::GroundHeight({1.0f, 3.0f, 1.0f}, block), 3.0f));
+    CHECK(test::Near(game::GroundHeight({1.0f, 3.04f, 1.0f}, block), 3.0f));
+    CHECK(game::GroundHeight({1.0f, 2.9f, 1.0f}, block) == 0.0f);
+    CHECK(game::GroundHeight({2.5f, 3.0f, 1.0f}, block) == 0.0f);
+    y = 3.0f;
+    vy = 0.0f;
+    CHECK(game::IsGrounded(y, vy, 3.0f) && !game::IsGrounded(y, 1.0f, 3.0f) && !game::IsGrounded(3.5f, 0.0f, 3.0f));
+    CHECK(game::StepVertical(y, vy, true, dt, 3.0f)); // jumps off it ...
+    for (int i = 0; i < 200 && !game::IsGrounded(y, vy, 3.0f); ++i)
+    {
+        game::StepVertical(y, vy, false, dt, 3.0f);
+    }
+    CHECK(y == 3.0f && vy == 0.0f); // ... and lands back on it
 }
 
 } // namespace
@@ -1368,10 +1760,16 @@ int main()
         {"DungeonRoomsAreWalledWithDoors", TestDungeonRoomsAreWalledWithDoors},
         {"ArrowsStopAtDungeonWalls", TestArrowsStopAtDungeonWalls},
         {"StairClimbFollowsTheFlight", TestStairClimbFollowsTheFlight},
+        {"StairwellArrivalClimbsOutOfThePit", TestStairwellArrivalClimbsOutOfThePit},
+        {"DungeonTest3UpperFloorByRibbon", TestDungeonTest3UpperFloorByRibbon},
         {"PortalArrivalWalksOutOfTheGate", TestPortalArrivalWalksOutOfTheGate},
+        {"RibbonTargetsTheStickInView", TestRibbonTargetsTheStickInView},
+        {"RibbonPullEndsBesideTheStick", TestRibbonPullEndsBesideTheStick},
         {"TorchPuzzleLightsEachOnceAndSolves", TestTorchPuzzleLightsEachOnceAndSolves},
         {"ArrowLightsTheFirstTorchOnItsPath", TestArrowLightsTheFirstTorchOnItsPath},
-        {"DungeonTorchesAndStairAreReachableAndSolid", TestDungeonTorchesAndStairAreReachableAndSolid},
+        {"DungeonTorchesGatedAndSolid", TestDungeonTorchesGatedAndSolid},
+        {"DungeonTest2HallUpperFloorAndGate", TestDungeonTest2HallUpperFloorAndGate},
+        {"DartGalleryStartsMovesAndClears", TestDartGalleryStartsMovesAndClears},
         {"EnemyTables", TestEnemyTables},
         {"EnemyIdsNeverCollideWithPlayers", TestEnemyIdsNeverCollideWithPlayers},
         {"RangedApproachesToShootingRange", TestRangedApproachesToShootingRange},

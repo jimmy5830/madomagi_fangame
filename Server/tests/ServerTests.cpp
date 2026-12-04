@@ -113,7 +113,7 @@ namespace en = game::enemy;
 
 void TestRoomEnemiesAreArrowTargets()
 {
-    rm::GameRoom room;
+    rm::GameRoom room(game::MapId::Test);
     std::array<combat::TargetView, rm::kMaxTargets> targets{};
     std::size_t count = room.CollectTargets(targets);
     CHECK(count == game::maps::kTestEnemySpawns.size()); // no players yet: only the spawn table
@@ -156,8 +156,9 @@ const en::Enemy* FirstAliveEnemy(const rm::GameRoom& room, std::uint32_t skipId 
 }
 
 // The dungeon's torch puzzle is the room's: an archer's arrow lights the torch it strikes (a second arrow on it changes
-// nothing), and after all three the puzzle is solved. Walls stop arrows: the North torch, hidden from the spawn behind
-// Start's north wall, is lit only once the archer stands in line with the north door. A swordsman cannot light one.
+// nothing). From the spawn in South, SouthE and SouthW stand in line with its side doors; the gated West / East torches
+// are not there yet (the dart gallery is not cleared), so nothing lights them and the puzzle stays unsolved. A
+// swordsman cannot light one, nor can Mami's musket (game::CanLightTorches).
 void TestRoomArrowsLightDungeonTorches()
 {
     rm::GameRoom room(game::MapId::DungeonTest2);
@@ -167,7 +168,7 @@ void TestRoomArrowsLightDungeonTorches()
     login.classType = game::ClassType::FrostArcher;
     room.OnPacket(archer, Bytes(login));
     CHECK(room.PlayerCount() == 1);
-    CHECK(room.Torches().TorchCount() == 3 && room.Torches().LitMask() == 0);
+    CHECK(room.Torches().TorchCount() == 4 && room.Torches().LitMask() == 0 && !room.Torches().Unlocked());
     CHECK(test::Near(room.PlayerPosition(1).x, 5.0f) && test::Near(room.PlayerPosition(1).z, 0.0f)); // SpawnPoint(0)
 
     auto fire = net::MakePacket<net::C2S_FireArrow>();
@@ -177,50 +178,172 @@ void TestRoomArrowsLightDungeonTorches()
         fire.aimDirection = math::Normalize(game::TorchFlamePosition(room.Torches().Spot(index)) - muzzle);
         ++fire.inputSeq;
         room.OnPacket(archer, Bytes(fire));
-        for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
+        for (std::uint32_t i = 0; i < rm::RangedCooldownTicks(game::ClassType::FrostArcher); ++i)
         {
             room.Tick();
         }
     };
-    shootAt(0); // North, from (5, 0, 0): its line leaves Start beside the north door, into the wall
-    CHECK(room.Torches().LitMask() == 0);
-    shootAt(2); // East and West stand in line with their doors (z = 0)
-    CHECK(room.Torches().LitMask() == 0b100 && !room.Torches().Solved());
-    shootAt(2); // already burning
-    CHECK(room.Torches().LitMask() == 0b100);
-    shootAt(1);
-    CHECK(room.Torches().LitMask() == 0b110 && !room.Torches().Solved());
+    shootAt(1); // SouthE, through the east door
+    CHECK(room.Torches().LitMask() == 0b0010 && !room.Torches().Solved());
+    shootAt(1); // already burning
+    CHECK(room.Torches().LitMask() == 0b0010);
+    shootAt(0); // SouthW, through the west door
+    CHECK(room.Torches().LitMask() == 0b0011 && !room.Torches().Solved());
+    shootAt(2); // West: gated, not there
+    shootAt(3);
+    CHECK(room.Torches().LitMask() == 0b0011 && !room.Torches().Solved());
 
-    // Run west (yaw -90 degrees faces -X) until in line with the north door, then the North torch is in sight.
-    auto move = net::MakePacket<net::C2S_MoveInput>();
-    move.yaw = -math::kPi / 2.0f;
-    move.buttons = net::kMoveButtonSprint;
-    for (std::uint32_t i = 0; i < 3 * game::kTickRateHz && room.PlayerPosition(1).x > 0.3f; ++i)
-    {
-        move.inputSeq = i + 1;
-        move.moveZ = 1.0f;
-        room.OnPacket(archer, Bytes(move));
-        room.Tick();
-    }
-    move.inputSeq += 1;
-    move.moveZ = 0.0f;
-    room.OnPacket(archer, Bytes(move));
-    room.Tick();
-    CHECK(std::fabs(room.PlayerPosition(1).x) < 1.0f);
-    shootAt(0);
-    CHECK(room.Torches().LitMask() == 0b111 && room.Torches().Solved());
-
-    // A swordsman's "arrow" lights nothing, even on a fresh room (aimed at East, in line with its door).
+    // A swordsman's "arrow" lights nothing, even on a fresh room (aimed at SouthE, in line with its door).
     rm::GameRoom fresh(game::MapId::DungeonTest2);
     const rm::Connection swordsman{nullptr, 2, 0};
     login.classType = game::ClassType::LightningSwordsman;
     fresh.OnPacket(swordsman, Bytes(login));
     fire.inputSeq = 1;
-    fire.aimDirection = math::Normalize(game::TorchFlamePosition(fresh.Torches().Spot(2)) -
+    fire.aimDirection = math::Normalize(game::TorchFlamePosition(fresh.Torches().Spot(1)) -
                                         (rm::SpawnPoint(0) +
                                          math::Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f}));
     fresh.OnPacket(swordsman, Bytes(fire));
     CHECK(fresh.Torches().LitMask() == 0);
+
+    // Nor does Mami's musket ball: it is a validated shot like the arrow, but it flies through the torches.
+    rm::GameRoom musketRoom(game::MapId::DungeonTest2);
+    const rm::Connection mami{nullptr, 3, 0};
+    login.classType = game::ClassType::MusketGunner;
+    musketRoom.OnPacket(mami, Bytes(login));
+    CHECK(musketRoom.PlayerCount() == 1);
+    for (const std::size_t index : {std::size_t{0}, std::size_t{1}})
+    {
+        fire.inputSeq = static_cast<std::uint32_t>(index + 1);
+        fire.aimDirection = math::Normalize(game::TorchFlamePosition(musketRoom.Torches().Spot(index)) -
+                                            (rm::SpawnPoint(0) +
+                                             math::Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f}));
+        musketRoom.OnPacket(mami, Bytes(fire));
+        for (std::uint32_t i = 0; i < rm::RangedCooldownTicks(game::ClassType::MusketGunner); ++i)
+        {
+            musketRoom.Tick();
+        }
+    }
+    CHECK(musketRoom.Torches().LitMask() == 0);
+}
+
+// The dart gallery is the room's too: Mami runs from the spawn round the hall's upper floor into the gallery, which
+// starts the run as she steps in; her musket balls then break the moving boards one by one (each aimed where the board
+// is as she fires), and the fifth clears the gallery and unlocks the gated torches.
+void TestRoomMusketBreaksDartsAndUnlocksTorches()
+{
+    rm::GameRoom room(game::MapId::DungeonTest2);
+    const rm::Connection mami{nullptr, 1, 0};
+    auto login = net::MakePacket<net::C2S_Login>();
+    std::memcpy(login.nickname, "mami", 4);
+    login.classType = game::ClassType::MusketGunner;
+    room.OnPacket(mami, Bytes(login));
+    CHECK(room.Darts().GetState() == game::DartGallery::State::Waiting);
+
+    auto move = net::MakePacket<net::C2S_MoveInput>();
+    move.buttons = net::kMoveButtonSprint;
+    const auto run = [&](float yaw, auto done) {
+        for (std::uint32_t i = 0; i < 5 * game::kTickRateHz && !done(room.PlayerPosition(1)); ++i)
+        {
+            ++move.inputSeq;
+            move.yaw = yaw;
+            move.moveZ = 1.0f;
+            room.OnPacket(mami, Bytes(move));
+            room.Tick();
+        }
+        ++move.inputSeq;
+        move.moveZ = 0.0f;
+        room.OnPacket(mami, Bytes(move));
+        room.Tick();
+    };
+    constexpr float kWest = -math::kPi / 2.0f;
+    constexpr float kEast = math::kPi / 2.0f;
+    run(kWest, [](const math::Vec3& p) { return p.x <= 0.3f; });
+    run(0.0f, [](const math::Vec3& p) { return p.z >= 9.0f; });   // through the door into the hall
+    CHECK(room.Darts().GetState() == game::DartGallery::State::Waiting);
+    run(kEast, [](const math::Vec3& p) { return p.x >= 4.5f; });  // beside the upper floor
+    run(0.0f, [](const math::Vec3& p) { return p.z >= 18.5f; });
+    run(kWest, [](const math::Vec3& p) { return p.x <= 0.3f; });
+    run(0.0f, [](const math::Vec3& p) { return p.z >= 23.0f; }); // into the gallery
+    CHECK(room.PlayerPosition(1).z >= 22.5f);
+    CHECK(room.Darts().Running());
+
+    auto fire = net::MakePacket<net::C2S_FireArrow>();
+    for (int attempt = 0; attempt < 20 && !room.Darts().Cleared(); ++attempt)
+    {
+        std::size_t board = 0;
+        while (room.Darts().IsHit(board))
+        {
+            ++board;
+        }
+        const std::size_t before = room.Darts().HitCount();
+        const math::Vec3 muzzle =
+            room.PlayerPosition(1) + math::Vec3{0.0f, game::CharacterBounds::kAttackHeight, 0.0f};
+        fire.aimDirection = math::Normalize(room.Darts().Position(board) - muzzle);
+        ++fire.inputSeq;
+        room.OnPacket(mami, Bytes(fire));
+        CHECK(room.Darts().HitCount() == before + 1); // this board, or one in front of it
+        for (std::uint32_t i = 0; i < rm::RangedCooldownTicks(game::ClassType::MusketGunner); ++i)
+        {
+            room.Tick();
+        }
+    }
+    CHECK(room.Darts().Cleared() && room.Darts().HitCount() == game::DartGallery::kCount);
+    CHECK(room.Torches().Unlocked() && room.Torches().IsPresent(2) && room.Torches().IsPresent(3));
+}
+
+// Mami's musket fires the same validated shot (C2S_FireArrow) as the bow: the room accepts it from a MusketGunner,
+// deals the musket's own damage (MusketTuning::kDamage), and holds her to the musket's own (shorter) cooldown.
+void TestRoomAcceptsMusketShots()
+{
+    rm::GameRoom room(game::MapId::Test);
+    const rm::Connection gunner{nullptr, 1, 0};
+    auto login = net::MakePacket<net::C2S_Login>();
+    std::memcpy(login.nickname, "mami", 4);
+    login.classType = game::ClassType::MusketGunner;
+    room.OnPacket(gunner, Bytes(login));
+    CHECK(room.PlayerCount() == 1);
+    CHECK(rm::RangedCooldownTicks(game::ClassType::MusketGunner) <
+          rm::RangedCooldownTicks(game::ClassType::FrostArcher));
+
+    const en::Enemy* target = FirstAliveEnemy(room);
+    CHECK(target != nullptr);
+    if (target == nullptr)
+    {
+        return;
+    }
+    const math::Vec3 feet = rm::SpawnPoint(0);
+    const std::uint32_t targetId = target->entityId;
+    const std::uint16_t maxHp = target->Type().maxHp;
+    auto fire = net::MakePacket<net::C2S_FireArrow>();
+    const auto aim = [&] {
+        const en::Enemy* e = room.Enemies().Find(targetId);
+        return math::Normalize(math::Vec3{e->position.x - feet.x, 0.0f, e->position.z - feet.z});
+    };
+    const auto damageTaken = [&] {
+        const en::Enemy* e = room.Enemies().Find(targetId);
+        return e != nullptr && e->IsAlive() ? static_cast<std::uint32_t>(maxHp - e->hp) : std::uint32_t{maxHp};
+    };
+    fire.inputSeq = 1;
+    fire.aimDirection = aim();
+    room.OnPacket(gunner, Bytes(fire));
+    CHECK(damageTaken() == std::min<std::uint32_t>(maxHp, game::MusketTuning::kDamage));
+    if (maxHp <= game::MusketTuning::kDamage)
+    {
+        return; // one shot killed it: the cooldown part needs a target that survives a shot
+    }
+
+    // Inside the musket's cooldown: dropped. Once it has passed (still well inside the bow's): accepted.
+    fire.inputSeq = 2;
+    room.OnPacket(gunner, Bytes(fire));
+    CHECK(damageTaken() == game::MusketTuning::kDamage);
+    for (std::uint32_t i = 0; i < rm::RangedCooldownTicks(game::ClassType::MusketGunner); ++i)
+    {
+        room.Tick();
+    }
+    fire.inputSeq = 3;
+    fire.aimDirection = aim();
+    room.OnPacket(gunner, Bytes(fire));
+    CHECK(damageTaken() == std::min<std::uint32_t>(maxHp, 2u * game::MusketTuning::kDamage));
 }
 
 // C2S_FireArrow is validated from the room's own transform: the first enemy on the path takes 50 damage and dies
@@ -228,7 +351,7 @@ void TestRoomArrowsLightDungeonTorches()
 // arrows at all.
 void TestRoomFireArrowDamagesKillsAndKeepsCooldown()
 {
-    rm::GameRoom room;
+    rm::GameRoom room(game::MapId::Test);
     const rm::Connection archer{nullptr, 1, 0}; // no session: the room's sends are skipped, its state is checked
     const rm::Connection swordsman{nullptr, 2, 0};
     for (const auto& [conn, cls] : {std::pair{archer, game::ClassType::FrostArcher},
@@ -286,7 +409,7 @@ void TestRoomFireArrowDamagesKillsAndKeepsCooldown()
                                                                        shots < 20;
              ++shots)
         {
-            for (std::uint32_t i = 0; i < rm::kArrowCooldownTicks; ++i)
+            for (std::uint32_t i = 0; i < rm::RangedCooldownTicks(game::ClassType::FrostArcher); ++i)
             {
                 room.Tick();
             }
@@ -333,7 +456,7 @@ void TestRoomFireArrowDamagesKillsAndKeepsCooldown()
 // shoots a bolt every 3 s; they fly through the room, land on the standing player, and cost no hp (attackDamage 0).
 void TestRoomRangedBoltsLandWithoutDamage()
 {
-    rm::GameRoom room;
+    rm::GameRoom room(game::MapId::Test);
     const rm::Connection archer{nullptr, 1, 0}; // no session: the room's sends are skipped, its state is checked
     auto login = net::MakePacket<net::C2S_Login>();
     std::memcpy(login.nickname, "bot", 3);
@@ -608,7 +731,7 @@ bool WaitUntil(Pred pred, std::chrono::milliseconds timeout = 3000ms)
 
 void TestThreeBotsLoginMoveLogout()
 {
-    rm::GameRoomHandler room;
+    rm::GameRoomHandler room(game::MapId::Test); // the arena: its enemies are spawned to every login
     room.Start();
     sn::NetworkServer server;
     const auto config = RoomTestConfig();
@@ -779,7 +902,9 @@ int main()
         {"DungeonRoomHasNoEnemiesAndWallsBlock", TestDungeonRoomHasNoEnemiesAndWallsBlock},
         {"RoomEnemiesAreArrowTargets", TestRoomEnemiesAreArrowTargets},
         {"RoomFireArrowDamagesKillsAndKeepsCooldown", TestRoomFireArrowDamagesKillsAndKeepsCooldown},
+        {"RoomAcceptsMusketShots", TestRoomAcceptsMusketShots},
         {"RoomArrowsLightDungeonTorches", TestRoomArrowsLightDungeonTorches},
+        {"RoomMusketBreaksDartsAndUnlocksTorches", TestRoomMusketBreaksDartsAndUnlocksTorches},
         {"RoomRangedBoltsLandWithoutDamage", TestRoomRangedBoltsLandWithoutDamage},
         {"MpmcQueueDeliversEverythingOnce", TestMpmcQueueDeliversEverythingOnce},
         {"ThreeBotsLoginMoveLogout", TestThreeBotsLoginMoveLogout},

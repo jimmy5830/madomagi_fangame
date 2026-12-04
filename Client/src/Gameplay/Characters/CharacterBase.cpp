@@ -1,6 +1,7 @@
 #include "Gameplay/Characters/CharacterBase.h"
 
 #include "Gameplay/Characters/MadokaBase.h"
+#include "Gameplay/Characters/MamiBase.h"
 #include "Gameplay/Characters/SayakaBase.h"
 
 namespace client::gameplay
@@ -25,6 +26,8 @@ std::unique_ptr<CharacterBase> CreateCharacter(CharacterId id)
         return std::make_unique<MadokaBase>();
     case CharacterId::Sayaka:
         return std::make_unique<SayakaBase>();
+    case CharacterId::Mami:
+        return std::make_unique<MamiBase>();
     default:
         return nullptr;
     }

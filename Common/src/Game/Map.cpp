@@ -64,6 +64,20 @@ math::Vec3 ResolveWalls(math::Vec3 feet, float radius, std::span<const WallBox> 
     return feet;
 }
 
+float GroundHeight(const math::Vec3& feet, std::span<const WallBox> walls) noexcept
+{
+    float ground = 0.0f;
+    for (const WallBox& wall : walls)
+    {
+        if (wall.max.y > ground && wall.max.y <= feet.y + kGroundSnap && feet.x >= wall.min.x &&
+            feet.x <= wall.max.x && feet.z >= wall.min.z && feet.z <= wall.max.z)
+        {
+            ground = wall.max.y;
+        }
+    }
+    return ground;
+}
+
 const RoomArea* FindRoom(const math::Vec3& feet, std::span<const RoomArea> rooms) noexcept
 {
     for (const RoomArea& room : rooms)

@@ -13,7 +13,7 @@
 //                   (1.31 m/s), slower than running (6 m/s), so a player who stops or walks is caught again.
 //                   Anyone it touches takes the archetype's attackDamage (30), once per shot
 //   Exposed 2 s ─── the spent orb glows red and becomes a weak point: an arrow that strikes it does
-//                   FrostArcherTuning::kWeakPointDamage (100) instead of kDamage (50). The boss holds still.
+//                   FrostArcherTuning::kWeakPointDamage (350) instead of the class damage (RangedDamage). The boss holds still.
 //   then attackCooldownTicks of rest, still facing the target, before the next charge.
 //
 // Between shots the orb idles white on the rim (drawn only); it is a weak point only while Exposed.

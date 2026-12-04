@@ -83,7 +83,7 @@ inline constexpr std::array<EnemyArchetype, static_cast<std::size_t>(EnemyArchet
     // ~3.2 m in radius. attackRange is measured centre to centre: inside 14 m she stops and fires the laser
     // (BossLaser.h) down at the player; 30 damage per beam hit. 300 hp: six arrows on the body (50 each), or three
     // on the red weak point she exposes after every beam (100 each).
-    {"Walpurgis", 300, 1.5f, 25.0f, 40.0f, 14.0f, EnemyAttackPattern::Laser, 30, kTickRateHz * 3 / 2, 30 * kTickRateHz, 3.2f, 10.4f},
+    {"Walpurgis", 1000, 1.5f, 25.0f, 40.0f, 14.0f, EnemyAttackPattern::Laser, 30, kTickRateHz * 3 / 2, 30 * kTickRateHz, 3.2f, 10.4f},
 }};
 
 [[nodiscard]] constexpr bool IsValidArchetype(std::uint8_t value) noexcept

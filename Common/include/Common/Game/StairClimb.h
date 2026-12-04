@@ -63,6 +63,26 @@ struct StairClimbTimes
     [[nodiscard]] constexpr float Total() const noexcept { return approach + climb + landing; }
 };
 
+// The climb up out of a stairwell (game::StairwellSpot) into the map it opens on: the same flight upside down in the
+// floor, its landing being the floor itself. In the dark at the bottom she walks onto the first step, climbs to the
+// floor (M_StairClimb, like the exit stair), and walks a few steps away from the opening.
+struct StairwellTuning
+{
+    static constexpr float kDepth = StairClimbTuning::kLandingHeight; // the pit's floor, below the room's
+    static constexpr float kStartZ = -0.9f;   // she starts this far in front of the first step, at the bottom
+    static constexpr float kWalkOutZ = StairClimbTuning::kClimbEndZ + 1.2f; // ... and stops this far up the climb
+    [[nodiscard]] static constexpr float ArrivalSeconds() noexcept
+    {
+        return (StairClimbTuning::kClimbStartZ - kStartZ) / StairClimbTuning::kWalkSpeed +
+               (StairClimbTuning::kClimbEndZ - StairClimbTuning::kClimbStartZ) / StairClimbTuning::kClimbSpeed +
+               (kWalkOutZ - StairClimbTuning::kClimbEndZ) / StairClimbTuning::kWalkSpeed;
+    }
+};
+
+// Where she stands `seconds` into the climb out of `stairwell` (Walk, Climb, Walk, then Idle once ArrivalSeconds()
+// have passed, on the floor beyond the opening).
+[[nodiscard]] StairClimbPose EvaluateStairwellArrival(const StairwellSpot& stairwell, float seconds) noexcept;
+
 [[nodiscard]] StairClimbTimes StairClimbTimesFrom(const StairSpot& stair, const math::Vec3& startFeet) noexcept;
 
 // Where the player stands `seconds` after starting the climb from `startFeet`. Past the end: arrived, in the arch.

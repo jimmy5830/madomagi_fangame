@@ -6,7 +6,9 @@
 //   - its solid pillars (PortalPillars), so players walk through the opening and not through the stone;
 //   - the walk out of it (EvaluatePortalArrival): from inside the veil, forward to the spawn, as the picture fades in
 //     after a map change (client MapTransitionCutscene);
-//   - where it stands on the dungeon's exit stair (StairPortalOffset): the same door, on the landing.
+//   - where it stands on the dungeon's exit stair (StairPortalOffset): the same door, on the landing;
+//   - as an exit (ExitGateSpot, MapDefinition::exitGates; DungeonTest2's upper floor): open once the torch puzzle is
+//     solved, stepping into its veil (InExitGate) starts the walk through it (EvaluateGateEntry) into the next map.
 //
 // Pure functions of their inputs, deterministic like StairClimb.h, so a room could move a player along them too.
 
@@ -43,6 +45,11 @@ struct PortalTuning
 // flush with the landing's back (author_upstair DEPTH), where the old arched doorway stood.
 inline constexpr math::Vec3 kStairPortalOffset{0.0f, StairClimbTuning::kLandingHeight, 4.1f - PortalTuning::kDepthHalf};
 
+// Exit gate trigger box (gate space): inside the opening, within this far of the veil.
+inline constexpr float kExitGateTriggerHalf = PortalTuning::kOpeningHalf - 0.25f;
+inline constexpr float kExitGateTriggerDepth = PortalTuning::kDepthHalf + 0.3f;
+inline constexpr float kGateEntryThrough = 0.9f; // the walk ends this far through the veil
+
 // The arrival gate standing `kArrivalEnd` behind `spawn`, its opening facing along `yaw` (she walks out toward the
 // spawn, facing yaw). For map tables: yaw must be a multiple of 90 degrees (PortalPillars is axis-aligned).
 [[nodiscard]] constexpr PortalSpot PortalBehindSpawn(const math::Vec3& spawn, int quarterTurns) noexcept
@@ -76,6 +83,15 @@ inline constexpr math::Vec3 kStairPortalOffset{0.0f, StairClimbTuning::kLandingH
     }
     return out;
 }
+
+// `feet` stands in the exit gate's opening (between the pillars, within reach of the veil, on its floor).
+[[nodiscard]] bool InExitGate(const ExitGateSpot& gate, const math::Vec3& feet) noexcept;
+
+// The walk through an exit gate: from `startFeet` (in its opening) straight on through the veil, kGateEntryThrough
+// past it on the far side, at walk speed, facing the way she goes (into the gate from whichever side she came).
+[[nodiscard]] float GateEntrySeconds(const ExitGateSpot& gate, const math::Vec3& startFeet) noexcept;
+[[nodiscard]] StairClimbPose EvaluateGateEntry(const ExitGateSpot& gate, const math::Vec3& startFeet,
+                                               float seconds) noexcept;
 
 // Where she stands `seconds` into the walk out of `portal` (the stair climb's pose type: Walk, then Idle at the
 // spawn once ArrivalSeconds() have passed).

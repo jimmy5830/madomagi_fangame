@@ -98,6 +98,10 @@ def parse_args():
     parser.add_argument("--palette-texture", default="",
                         help="flat-colour texture (PNG) to bake into per-triangle material colours: each triangle "
                              "takes the palette colour under its UVs, one submesh per colour (no runtime textures)")
+    parser.add_argument("--palette-from-materials", action="store_true",
+                        help="like --palette-texture, but each material uses the image texture linked into its own "
+                             "Base Color (models with one texture per material), reduced with the shaded-paint rule "
+                             "(PaletteTexture); materials without one keep their plain colour")
     return parser.parse_args(argv)
 
 
@@ -288,13 +292,19 @@ class PaletteTexture:
     Triangles: sampled at the UV centroid and at three points pulled 60% toward each corner; the most common
     palette colour wins (the centroid breaks ties). A sliver that straddles a painted outline thus takes the
     colour it mostly covers instead of whatever lies exactly at its centre.
+
+    With shaded=True (painted gradients, e.g. an anime character's texture) a colour between two others is real
+    paint, not an edge blend: every bin holding at least SHADED_MIN_SHARE is kept, and a bin closer than
+    SHADED_MERGE (sRGB distance) to a more common colour is merged into it instead.
     """
 
     LEVELS = 6
     MIN_SHARE = 0.003
+    SHADED_MIN_SHARE = 0.004
+    SHADED_MERGE = 0.08
     WEIGHTS = np.array([[1 / 3, 1 / 3, 1 / 3], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]])
 
-    def __init__(self, path):
+    def __init__(self, path, shaded=False):
         if not os.path.isfile(path):
             raise CookError(f"palette texture not found: {path}")
         image = bpy.data.images.load(path, check_existing=False)
@@ -312,15 +322,19 @@ class PaletteTexture:
         flat = self.texels.reshape(-1, 3)
         bins = np.rint(flat * (self.LEVELS - 1)).astype(np.int64) @ np.array([self.LEVELS ** 2, self.LEVELS, 1])
         unique, inverse, counts = np.unique(bins, return_inverse=True, return_counts=True)
-        keep = np.flatnonzero(counts >= self.MIN_SHARE * len(flat))
+        share = self.SHADED_MIN_SHARE if shaded else self.MIN_SHARE
+        keep = np.flatnonzero(counts >= share * len(flat))
         keep = keep[np.argsort(-counts[keep], kind="stable")]  # most painted colour first: stable submesh order
         inverse = inverse.reshape(-1)
         accepted = []
         for b in keep:
             candidate = flat[inverse == b].mean(axis=0)
+            if shaded:
+                if all(float(np.linalg.norm(candidate - p)) >= self.SHADED_MERGE for p in accepted):
+                    accepted.append(candidate)
             # Long outlines leave enough anti-aliased texels to pass MIN_SHARE, but such a blend lies on the
             # segment between the two paints it mixes (white/black -> grey, blue/black -> navy): drop it.
-            if not any(self._on_segment(candidate, p, q) for i, p in enumerate(accepted) for q in accepted[i + 1:]):
+            elif not any(self._on_segment(candidate, p, q) for i, p in enumerate(accepted) for q in accepted[i + 1:]):
                 accepted.append(candidate)
         self.colors_srgb = np.array(accepted)
         if len(self.colors_srgb) == 0:
@@ -401,11 +415,29 @@ def skin_vertices(obj, mesh, palette):
     return joints, weights, unweighted
 
 
-def extract(objects, axis, palette, texture=None):
+def base_color_image_path(material):
+    """Absolute file path of the image texture linked into the material's Principled Base Color, or None."""
+    tree = getattr(material, "node_tree", None) if material is not None else None
+    if tree is None:
+        return None
+    bsdf = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        return None
+    base = {s.identifier: s for s in bsdf.inputs}.get("Base Color")
+    if base is None or not base.is_linked:
+        return None
+    node = base.links[0].from_node
+    if node.type != "TEX_IMAGE" or node.image is None or not node.image.filepath:
+        return None
+    return os.path.normpath(bpy.path.abspath(node.image.filepath, library=node.image.library))
+
+
+def extract(objects, axis, palette, texture_for=None):
     """Per-corner engine-space positions/normals (before scale and pivot), skinning and material ids.
 
-    With a PaletteTexture, every triangle of an object that has a UV map is split off its material into
-    '<material>#<k>' carrying palette colour k (objects without UVs keep their plain material colour).
+    texture_for(material) -> PaletteTexture or None. Every triangle whose material has one (and whose object has a
+    UV map) is split off its material into '<material>#<k>' carrying that texture's palette colour k; the rest keep
+    their plain material colour.
     """
     depsgraph = bpy.context.evaluated_depsgraph_get()
     material_keys = []  # global material list, index = submesh slot
@@ -464,22 +496,30 @@ def extract(objects, axis, palette, texture=None):
             local_mat = np.clip(local_mat, 0, len(slot_to_global) - 1)
             global_mat = np.asarray(slot_to_global, dtype=np.int32)[local_mat]
 
+            textures = []
+            for slot_index in range(len(slot_to_global)):
+                material = slots[slot_index].material if slot_index < len(slots) else None
+                textures.append(texture_for(material) if texture_for is not None else None)
             uv_layer = mesh.uv_layers.active
-            if texture is not None and uv_layer is not None:
+            if any(t is not None for t in textures) and uv_layer is not None:
                 uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
                 uv_layer.data.foreach_get("uv", uvs)
                 corner_uvs = uvs.reshape(-1, 2).astype(np.float64)[loops.reshape(-1, 3)]
-                colors = texture.classify(corner_uvs)
-                baked = np.empty_like(global_mat)
-                for material_id, color_id in {(int(m), int(c)) for m, c in zip(global_mat, colors)}:
-                    base_name = material_keys[material_id][0]
-                    key = f"{base_name}#{color_id}"
-                    if key not in material_lookup:
-                        material_lookup[key] = len(material_keys)
-                        material_keys.append((key, (texture.color(color_id), 0.0)))
-                    baked[(global_mat == material_id) & (colors == color_id)] = material_lookup[key]
+                baked = global_mat.copy()
+                for slot_index, texture in enumerate(textures):
+                    selected = np.flatnonzero(local_mat == slot_index)
+                    if texture is None or len(selected) == 0:
+                        continue
+                    colors = texture.classify(corner_uvs[selected])
+                    base_name = material_keys[slot_to_global[slot_index]][0]
+                    for color_id in np.unique(colors):
+                        key = f"{base_name}#{int(color_id)}"
+                        if key not in material_lookup:
+                            material_lookup[key] = len(material_keys)
+                            material_keys.append((key, (texture.color(int(color_id)), 0.0)))
+                        baked[selected[colors == color_id]] = material_lookup[key]
                 global_mat = baked
-            elif texture is not None:
+            elif any(t is not None for t in textures):
                 log(f"warning: '{obj.name}' has no UV map; it keeps its material colour")
             tri_materials.append(global_mat)
 
@@ -741,9 +781,24 @@ def main():
         bone_names, palette = ["Root"], {}
         original_pose_position = None
 
-    texture = PaletteTexture(os.path.abspath(args.palette_texture)) if args.palette_texture else None
+    if args.palette_texture and args.palette_from_materials:
+        raise CookError("--palette-texture and --palette-from-materials are exclusive")
+    texture_for = None
+    if args.palette_texture:
+        shared = PaletteTexture(os.path.abspath(args.palette_texture))
+        texture_for = lambda material: shared  # noqa: E731  (one texture for every material)
+    elif args.palette_from_materials:
+        cache = {}
+
+        def texture_for(material):
+            path = base_color_image_path(material)
+            if path is None:
+                return None
+            if path not in cache:
+                cache[path] = PaletteTexture(path, shaded=True)
+            return cache[path]
     positions_u, normals, joints, weights, tri_corners, tri_materials, material_keys = extract(objects, axis, palette,
-                                                                                              texture)
+                                                                                              texture_for)
     offset = pivot_offset(positions_u, args.pivot)
 
     # Similarity transform from Blender world space to the engine: C = T(-s*offset) * S(s) * A.

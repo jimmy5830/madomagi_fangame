@@ -60,6 +60,7 @@ enum class PacketId : std::uint16_t
     S2C_EnemyBoltFire,     // a ranged enemy shot a bolt (clients fly it themselves)
     S2C_EnemyBoltHit,      // that bolt struck a player and stopped
     S2C_TorchLit,          // an arrow struck a dungeon torch (or the puzzle state for a joiner)
+    S2C_DartGallery,       // the dart minigame started, a musket ball broke a board, or its state for a joiner
     S2C_End,               // sentinel, not a real packet
 };
 

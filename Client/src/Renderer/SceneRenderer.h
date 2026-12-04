@@ -23,18 +23,23 @@ enum class MeshId : std::uint8_t
     Cube,
     Sphere,
     Player,  // first selectable character's cooked Soulgem model (CharacterBase::ModelFile); falls back to Cube
-    Player2, // second selectable character's (both loaded up front, so switching never touches the GPU); Cube
+    Player2, // second selectable character's (all loaded up front, so switching never touches the GPU); Cube
+    Player3, // third selectable character's; Cube
     Bow,     // held bow (CharacterBase::Weapons); falls back to Cube, check HasModel
     Sabre,   // held sword (CharacterBase::Weapons); falls back to Cube, check HasModel
+    Musket,  // held musket (CharacterBase::Weapons); falls back to Cube, check HasModel
     Arrow,  // nocked and flying arrows; falls back to Cube, check HasModel
     Grid,   // ground grid (SceneModels::grid), already in world space: draw with an identity world matrix
     MapTest,         // cooked level backdrops (game::MapId), already in world space (identity world);
     MapDungeonTest2, // no fallback, check HasModel
+    MapDungeonTest3,
     WalpurgisBody, // boss body (EnemyModel::Walpurgis); falls back to Cube, check HasModel
     WalpurgisGear, // boss gear, same origin as the body, spun about its vertical axis; falls back to Cube
     HitSparkBurst, // arrow impact effect parts (HitSpark.blend, HitSparkEffects); no fallback, check HasModel
     HitSparkCore,
     HitSparkRing,
+    MusketSparkStar, // musket impact effect parts (MusketSpark.blend, HitSparkEffects); no fallback, check HasModel
+    MusketSparkRays,
     WalpLaserBeam,   // Walpurgis laser parts (WalpLaser.blend, WalpLaserEffects); no fallback, check HasModel
     WalpLaserCharge,
     WalpLaserMarker,
@@ -50,6 +55,9 @@ enum class MeshId : std::uint8_t
     UpstairSeal,
     PortalFrame, // dimension gate (Portal.blend, DungeonProps); no fallback, check HasModel
     PortalVeil,
+    RibbonBand, // Mami's ribbon (Ribbon.blend, RibbonGrapple): the stretched band and the coil round a stick;
+    RibbonCoil, // no fallback, check HasModel
+    Stick,      // ribbon stick (Stick.blend) at every game::StickSpot; no fallback, check HasModel
     Count
 };
 
@@ -58,16 +66,21 @@ struct SceneModels
 {
     std::filesystem::path player;
     std::filesystem::path player2;
+    std::filesystem::path player3;
     std::filesystem::path bow;
     std::filesystem::path sabre;
+    std::filesystem::path musket;
     std::filesystem::path arrow;
     std::filesystem::path mapTest;
     std::filesystem::path mapDungeonTest2;
+    std::filesystem::path mapDungeonTest3;
     std::filesystem::path walpurgisBody;
     std::filesystem::path walpurgisGear;
     std::filesystem::path hitSparkBurst;
     std::filesystem::path hitSparkCore;
     std::filesystem::path hitSparkRing;
+    std::filesystem::path musketSparkStar;
+    std::filesystem::path musketSparkRays;
     std::filesystem::path walpLaserBeam;
     std::filesystem::path walpLaserCharge;
     std::filesystem::path walpLaserMarker;
@@ -83,6 +96,9 @@ struct SceneModels
     std::filesystem::path upstairSeal;
     std::filesystem::path portalFrame;
     std::filesystem::path portalVeil;
+    std::filesystem::path ribbonBand;
+    std::filesystem::path ribbonCoil;
+    std::filesystem::path stick;
     GridDesc grid; // the caller sizes it to the play area
 };
 
@@ -128,7 +144,8 @@ struct Camera
 class SceneRenderer
 {
 public:
-    // Bow string (2) + arrow trails (3 per arrow in flight) + hit spark streaks (HitSparkEffects::kMaxStreaks)
+    // Bow string (2) + arrow trails (3 per arrow in flight; a musket ball's tracer, sharing the pool, takes 2)
+    // + hit spark streaks (HitSparkEffects::kMaxStreaks)
     // + boss laser aim lines (WalpLaserEffects::kMaxLasers) + dungeon torch embers (DungeonProps::kMaxEmberBeams).
     static constexpr std::size_t kMaxBeams = 656 + 48;
 

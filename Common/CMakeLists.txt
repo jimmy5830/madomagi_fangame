@@ -40,9 +40,12 @@ set(COMMON_SOURCES
     include/Common/Game/TorchPuzzle.h
     include/Common/Game/StairClimb.h
     include/Common/Game/Portal.h
+    include/Common/Game/Ribbon.h
     src/Game/TorchPuzzle.cpp
+    src/Game/DartGallery.cpp
     src/Game/StairClimb.cpp
-    src/Game/Portal.cpp)
+    src/Game/Portal.cpp
+    src/Game/Ribbon.cpp)
 
 add_library(Common STATIC ${COMMON_SOURCES})
 add_library(Project::Common ALIAS Common)

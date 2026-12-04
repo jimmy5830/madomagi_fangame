@@ -46,6 +46,7 @@ public:
 
     [[nodiscard]] MovementLimits Limits() const noexcept override;
     [[nodiscard]] ActionPose Pose() const noexcept override;
+    [[nodiscard]] AimState Aim() const noexcept override;
 
     [[nodiscard]] BowState State() const noexcept { return m_state; }
     [[nodiscard]] float StateSeconds() const noexcept { return m_stateSeconds; }

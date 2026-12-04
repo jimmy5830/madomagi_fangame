@@ -10,6 +10,7 @@
 #include "Common/Game/EnemyPool.h"
 #include "Common/Game/KillLedger.h"
 #include "Common/Game/Map.h"
+#include "Common/Game/DartGallery.h"
 #include "Common/Game/TorchPuzzle.h"
 #include "Common/Net/Packets.h"
 #include "Gameplay/Enemies/EnemyBase.h"
@@ -56,6 +57,7 @@ struct ArrowOutcome
 {
     std::optional<net::S2C_ArrowHit> hit;
     std::optional<net::S2C_TorchLit> torch; // the arrow struck a puzzle torch first (then `hit` is empty)
+    std::optional<net::S2C_DartGallery> dart; // a musket ball broke a dartboard first (then the others are empty)
     std::optional<net::S2C_EnemyDespawn> despawn; // the hit killed the enemy
     // Presentation only (what the client already knew about the target, not part of the packets): the struck
     // enemy's kind (sizes the hit spark), and on a kill its last view, so it can stay drawn until the predicted
@@ -99,10 +101,11 @@ public:
 
     // What the room does with a C2S_FireArrow (GameRoom::HandleFireArrow): validates the shot from the shooter's
     // feet with the shared combat::ValidateArrow, kills the first enemy on the path and credits the kill to the
-    // shooter's KillLedger; a puzzle torch struck before any enemy stops the arrow and is lit instead. Returns the
-    // packets the room would broadcast; the despawn is already applied to the views.
+    // shooter's KillLedger; a puzzle torch struck before any enemy stops a frost arrow and is lit instead, and a musket
+    // ball (`shooterClass` MusketGunner) breaks a dartboard it meets first. Returns the packets the room would
+    // broadcast; the despawn is already applied to the views.
     [[nodiscard]] ArrowOutcome FireArrow(const net::C2S_FireArrow& packet, const math::Vec3& shooterFeet,
-                                         std::uint32_t tick) noexcept;
+                                         game::ClassType shooterClass, std::uint32_t tick) noexcept;
 
     // What the room would do with a C2S_SwordSlash: rebuilds the swing from the attacker's feet and the packet's yaw
     // with the shared combat::ValidateSlash (OBB sweep), deals LightningSwordsmanTuning::kSlashDamage to every enemy
@@ -119,6 +122,10 @@ public:
     [[nodiscard]] const game::TorchPuzzle& Torches() const noexcept { return m_torches; }
     // Offline test shortcut (F9): lights torch `index` as an arrow would. True if it was not burning yet.
     bool DebugLightTorch(std::size_t index) noexcept { return m_torches.Light(index); }
+    // The map's dart gallery as the room holds it (GameRoom::Darts): Tick starts it when the player steps in.
+    [[nodiscard]] const game::DartGallery& Darts() const noexcept { return m_darts; }
+    // Offline test shortcut (F9): every board broken at once, the gated torches up. True if it changed anything.
+    bool DebugClearDarts() noexcept;
 
 private:
     // GameRoom::ApplyDamage for the local player: hp down, and the S2C_PlayerHit it would broadcast.
@@ -132,6 +139,7 @@ private:
     game::enemy::EnemyPool m_pool; // authority (offline)
     game::KillLedger m_kills;      // the local player's credited kills (the room keeps one per player)
     game::TorchPuzzle m_torches;   // the map's puzzle torches (authority, offline)
+    game::DartGallery m_darts;     // the map's dart gallery gimmick (authority, offline)
     game::MapId m_map = game::MapId::Test; // its walls stop arrows (combat::ValidateArrowWalls)
     std::uint16_t m_playerHp = game::PlayerTuning::kMaxHp; // RoomPlayer::hp of the local player
     std::vector<EnemyBase> m_views; // what the renderer reads; capacity reserved once, never grows past it

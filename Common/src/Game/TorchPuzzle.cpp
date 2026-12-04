@@ -11,11 +11,27 @@ void TorchPuzzle::Load(std::span<const TorchSpot> torches) noexcept
     m_count = std::min(torches.size(), kMaxTorches);
     std::copy_n(torches.begin(), m_count, m_spots.begin());
     m_lit = 0;
+    m_gated = 0;
+    for (std::size_t i = 0; i < m_count; ++i)
+    {
+        if (m_spots[i].gated != 0)
+        {
+            m_gated = static_cast<std::uint8_t>(m_gated | (1u << i));
+        }
+    }
+    m_unlocked = false;
+}
+
+bool TorchPuzzle::Unlock() noexcept
+{
+    const bool first = !m_unlocked;
+    m_unlocked = true;
+    return first;
 }
 
 bool TorchPuzzle::Light(std::size_t index) noexcept
 {
-    if (index >= m_count || IsLit(index))
+    if (!IsPresent(index) || IsLit(index))
     {
         return false;
     }
@@ -25,15 +41,25 @@ bool TorchPuzzle::Light(std::size_t index) noexcept
 
 void TorchPuzzle::SetLitMask(std::uint8_t mask) noexcept
 {
-    m_lit = static_cast<std::uint8_t>(mask & AllMask());
+    const std::uint8_t absent = m_unlocked ? 0u : m_gated;
+    m_lit = static_cast<std::uint8_t>(mask & AllMask() & ~absent);
 }
 
-std::size_t TorchPuzzle::CollectHitVolumes(std::span<collision::Capsule> out) const noexcept
+std::size_t TorchPuzzle::CollectHitVolumes(std::span<collision::Capsule> out,
+                                           std::span<std::uint8_t> indices) const noexcept
 {
-    const std::size_t count = std::min(out.size(), m_count);
-    for (std::size_t i = 0; i < count; ++i)
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < m_count && count < out.size(); ++i)
     {
-        out[i] = TorchHitVolume(m_spots[i]);
+        if (!IsPresent(i))
+        {
+            continue;
+        }
+        if (count < indices.size())
+        {
+            indices[count] = static_cast<std::uint8_t>(i);
+        }
+        out[count++] = TorchHitVolume(m_spots[i]);
     }
     return count;
 }

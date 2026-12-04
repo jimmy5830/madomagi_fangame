@@ -44,7 +44,8 @@ class GameRoomHandler final : public network::IPacketHandler
 public:
     static constexpr std::size_t kEventQueueCapacity = 1024;
 
-    GameRoomHandler() = default;
+    // The room plays `map` (default: the game's start map, game::kDefaultMap).
+    explicit GameRoomHandler(game::MapId map = game::kDefaultMap) : m_room(map) {}
     ~GameRoomHandler() { Stop(); }
     GameRoomHandler(const GameRoomHandler&) = delete;
     GameRoomHandler& operator=(const GameRoomHandler&) = delete;

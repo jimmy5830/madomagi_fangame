@@ -20,7 +20,8 @@ Madoka's author_locomotion.py; the cook resamples at 30 fps.
 Socket.Sabre: a deform bone without vertex weights (kept in the cooked palette, moves nothing) under RightHand_016,
 at the grip inside her right fist (the importer's Eff2_018 effector). Its axes ARE the sabre's axes (Sabre.blend:
 origin = grip, blade +Z, cutting edge -Y), so the engine places the sabre with the socket's bind rotation like the
-bow (BowRig). In the T-pose bind: blade forward (-Y), edge down (-Z), i.e. the hand bone's own axes.
+bow (BowRig). Held reversed: the hand bone's own axes turned GRIP_ROLL about its Y, so in s_idle the blade hangs
+from her right fist down and out to her right (not across her legs), the edge facing back.
 """
 
 import math
@@ -39,6 +40,7 @@ ATTACK_RATE = 1.25  # s_attack plays S_Attack01 this much faster (1.52 s -> ~1.2
 SOCKET = "Socket.Sabre"
 SOCKET_PARENT = "RightHand_016"
 SOCKET_AT = "Eff2_018"  # grip point: the importer's right-hand effector bone
+GRIP_ROLL = -100.0      # degrees about the hand's Y: blade out of the far side of the fist, down and outward
 FEET = ("LeftFoot_040", "RightFoot_043")
 CONTACT_BAND = 0.025    # m above the lowest ankle height that still counts as planted
 
@@ -62,8 +64,10 @@ def ensure_socket():
     bone = eb.get(SOCKET) or eb.new(SOCKET)
     bone.head = eb[SOCKET_AT].head.copy()
     bone.tail = bone.head + Vector((0.0, 0.0, 0.1))
-    # Same axes as the hand bone (X right, Y up the bone, Z forward... in the T-pose: X=+X, Y=+Z, Z=-Y).
-    frame = hand.matrix.to_3x3()
+    # The hand bone's axes (X right, Y up the bone, Z forward... in the T-pose: X=+X, Y=+Z, Z=-Y), turned
+    # GRIP_ROLL about Y: the edge (-Y) keeps facing the same way, the blade (+Z) swings from the thumb side of the
+    # fist (across her body in s_idle) round to the far side, so it hangs down and out away from her.
+    frame = hand.matrix.to_3x3() @ Matrix.Rotation(math.radians(GRIP_ROLL), 3, "Y")
     m = frame.to_4x4()
     m.translation = bone.head
     bone.matrix = m

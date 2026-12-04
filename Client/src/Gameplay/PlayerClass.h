@@ -57,6 +57,19 @@ enum class ActionPose : std::uint8_t
     BowHold,
     BowRelease,
     SwordSlash,
+    MusketRaise, // the musket comes up to the aim
+    MusketAim,   // held level on the target
+    MusketFire,  // the shot's recoil, back onto the aim
+};
+
+// How a ranged class is aiming this tick, for the presentation every ranged class shares: the over-the-shoulder aim
+// camera and the reticle on where the shot would land (main.cpp). A melee class is not `ranged`.
+struct AimState
+{
+    bool ranged = false;        // the primary attack is a shot along the camera aim
+    bool readied = false;       // a shot is ready to leave (arrow nocked / musket raised): the reticle closes in
+    bool followThrough = false; // just fired: the aim camera stays in, so rapid shots do not bounce it
+    float progress = 0.0f;      // 0..1 how far the shot is readied (the draw / the raise); 1 = ready
 };
 
 class PlayerClass
@@ -73,6 +86,7 @@ public:
 
     [[nodiscard]] virtual MovementLimits Limits() const noexcept { return {}; }
     [[nodiscard]] virtual ActionPose Pose() const noexcept { return ActionPose::None; }
+    [[nodiscard]] virtual AimState Aim() const noexcept { return {}; }
 
 protected:
     [[nodiscard]] bool IsOffCooldown(std::uint64_t nowMs) const noexcept { return nowMs >= m_nextAttackMs; }

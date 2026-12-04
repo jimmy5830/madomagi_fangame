@@ -4,7 +4,9 @@
 #include "Gameplay/Characters/CharacterBase.h"
 #include "Gameplay/FrostArcher.h"
 #include "Gameplay/LightningSwordsman.h"
+#include "Gameplay/MusketGunner.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace client::gameplay
@@ -34,6 +36,8 @@ std::unique_ptr<PlayerClass> CreatePlayerClass(game::ClassType type)
         return std::make_unique<FrostArcher>();
     case game::ClassType::LightningSwordsman:
         return std::make_unique<LightningSwordsman>();
+    case game::ClassType::MusketGunner:
+        return std::make_unique<MusketGunner>();
     default:
         return nullptr;
     }
@@ -144,6 +148,142 @@ ActionPose FrostArcher::Pose() const noexcept
     default:
         return ActionPose::None; // Recover fades the layer out
     }
+}
+
+AimState FrostArcher::Aim() const noexcept
+{
+    float progress = 0.0f;
+    if (m_state == BowState::Draw)
+    {
+        progress = std::clamp(m_stateSeconds / kDrawSeconds, 0.0f, 1.0f);
+    }
+    else if (m_state == BowState::Hold)
+    {
+        progress = 1.0f;
+    }
+    return {.ranged = true,
+            .readied = IsArrowNocked(),
+            .followThrough = m_state == BowState::Release,
+            .progress = progress};
+}
+
+// ----- Musket Gunner ------------------------------------------------------------
+void MusketGunner::Enter(MusketState state) noexcept
+{
+    m_state = state;
+    m_stateSeconds = 0.0f;
+}
+
+std::size_t MusketGunner::Tick(const AttackContext& ctx, const AttackInput& input, float dt,
+                               std::span<std::byte> sendBuffer) noexcept
+{
+    m_stateSeconds += dt;
+    m_aimQueued = (m_aimQueued || input.pressed) && input.down && !input.cancel;
+
+    if (input.cancel)
+    {
+        if (m_state == MusketState::Raise || m_state == MusketState::Aim)
+        {
+            Enter(MusketState::Recover); // Esc: the musket comes down, nothing is fired
+        }
+        return 0;
+    }
+
+    // A held press brings the musket (back) up as soon as the cooldown allows; out of the shot's recoil it is
+    // already up, so it goes straight to Aim.
+    const bool aimNow = m_aimQueued && IsOffCooldown(ctx.nowMs);
+    switch (m_state)
+    {
+    case MusketState::Idle:
+        if (aimNow)
+        {
+            m_aimQueued = false;
+            Enter(MusketState::Raise);
+        }
+        return 0;
+
+    case MusketState::Raise:
+    case MusketState::Aim:
+        if (input.down)
+        {
+            if (m_state == MusketState::Raise && m_stateSeconds >= kRaiseSeconds)
+            {
+                Enter(MusketState::Aim);
+            }
+            return 0;
+        }
+        break; // released: fire below
+
+    case MusketState::Fire:
+    case MusketState::Recover:
+        if (aimNow)
+        {
+            m_aimQueued = false;
+            Enter(MusketState::Aim);
+        }
+        else if (m_state == MusketState::Fire && m_stateSeconds >= kFireSeconds)
+        {
+            Enter(MusketState::Recover);
+        }
+        else if (m_state == MusketState::Recover && m_stateSeconds >= kRecoverSeconds)
+        {
+            Enter(MusketState::Idle);
+        }
+        return 0;
+    }
+
+    // The shot: it leaves now, and the cooldown starts from this moment.
+    Enter(MusketState::Fire);
+    if (sendBuffer.size() < sizeof(net::C2S_FireArrow) ||
+        !ConsumeCooldown(ctx.nowMs, game::MusketTuning::kCooldownMs))
+    {
+        return 0;
+    }
+    auto packet = net::MakePacket<net::C2S_FireArrow>();
+    packet.inputSeq = ctx.inputSeq;
+    packet.clientTick = ctx.clientTick;
+    packet.aimDirection = math::Normalize(ctx.aimDirection);
+    return WritePacket(packet, sendBuffer);
+}
+
+MovementLimits MusketGunner::Limits() const noexcept
+{
+    switch (m_state)
+    {
+    case MusketState::Raise:
+    case MusketState::Aim:
+        return {.allowRun = false, .allowJump = false, .faceAim = true};
+    case MusketState::Fire:
+        return {.allowRun = true, .allowJump = true, .faceAim = true}; // the recoil still faces the shot
+    default:
+        return {};
+    }
+}
+
+ActionPose MusketGunner::Pose() const noexcept
+{
+    switch (m_state)
+    {
+    case MusketState::Raise:
+        return ActionPose::MusketRaise;
+    case MusketState::Aim:
+        return ActionPose::MusketAim;
+    case MusketState::Fire:
+        return ActionPose::MusketFire;
+    default:
+        return ActionPose::None; // Recover fades the layer out
+    }
+}
+
+AimState MusketGunner::Aim() const noexcept
+{
+    const float progress = m_state == MusketState::Raise ? std::clamp(m_stateSeconds / kRaiseSeconds, 0.0f, 1.0f)
+                           : m_state == MusketState::Aim ? 1.0f
+                                                         : 0.0f;
+    return {.ranged = true,
+            .readied = m_state == MusketState::Raise || m_state == MusketState::Aim,
+            .followThrough = m_state == MusketState::Fire,
+            .progress = progress};
 }
 
 // ----- Lightning Swordsman ------------------------------------------------------

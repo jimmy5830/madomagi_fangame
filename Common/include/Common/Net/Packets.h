@@ -214,6 +214,28 @@ struct S2C_TorchLit
 };
 
 // ---------------------------------------------------------------------------
+// Dart gallery gimmick (game::DartGallery)
+// ---------------------------------------------------------------------------
+inline constexpr std::uint8_t kNoDart = 0xFF;
+
+// The room's dart gallery: sent when a run starts (dartIndex = kNoDart, shooterId 0), when a musket ball breaks a board
+// (dartIndex = the board; the ball stops there), and to a player who just joined (kNoDart). Always the whole state:
+// once `state` is Cleared the map's gated torches stand (TorchPuzzle::Unlock).
+struct S2C_DartGallery
+{
+    static constexpr PacketId kId = PacketId::S2C_DartGallery;
+    PacketHeader header;
+    std::uint32_t shooterId;
+    std::uint32_t inputSeq;  // the shooter's C2S_FireArrow::inputSeq: which predicted ball stops at the board
+    std::uint8_t dartIndex;  // the broken board, or kNoDart (state sync)
+    std::uint8_t state;      // game::DartGallery::State
+    std::uint8_t hitMask;    // bit i = board i broken, after this hit
+    float seconds;           // the run's clock (the boards' positions: game::DartPositionAt)
+    Vec3 impactPosition;
+    float timeOfImpact;      // [0, 1] along the kMaxRange path, as S2C_ArrowHit
+};
+
+// ---------------------------------------------------------------------------
 // Kill count (game::KillLedger)
 // ---------------------------------------------------------------------------
 // Sent by a client when an enemy its own attack hit is despawned. Informational: the room only accepts it for a
@@ -320,6 +342,7 @@ static_assert(Packet<S2C_EnemyBoltHit>);
 static_assert(Packet<C2S_FireArrow>);
 static_assert(Packet<S2C_ArrowHit>);
 static_assert(Packet<S2C_TorchLit>);
+static_assert(Packet<S2C_DartGallery>);
 static_assert(Packet<C2S_SwordSlash>);
 static_assert(Packet<S2C_SlashHit>);
 static_assert(Packet<S2C_ChainLightning>);

@@ -31,7 +31,7 @@ bin/<Config>/assets/Madoka.sgm  ──▶  soulgem::LoadSgmFile ──▶ Upload
 6. 클립: 모든 액션을 초당 30프레임으로 굽습니다. 본마다 부모 기준 위치 + 쿼터니언으로 저장하고, 수평 루트 모션은 제거합니다(이동은 게임 코드가 담당)
 7. 임시 파일에 쓴 뒤 교체(원자적 쓰기), 원본 `.blend`의 CRC-32 기록
 
-옵션: `--objects A,B` · `--collections A,B` · `--pivot object|feet|center` · `--forward=-Y|+Y` · `--scale <f>` · `--oneshot A,B` · `--actions A,B` (이 액션만 쿠킹, 기본은 전부) · `--palette-texture <png>`
+옵션: `--objects A,B` · `--collections A,B` · `--pivot object|feet|center` · `--forward=-Y|+Y` · `--scale <f>` · `--oneshot A,B` · `--actions A,B` (이 액션만 쿠킹, 기본은 전부) · `--palette-texture <png>` · `--palette-from-materials` (재질마다 Base Color에 연결된 자기 텍스처를 음영 그림 규칙으로 팔레트화)
 
 ## CMake에서 에셋 추가
 ```cmake
@@ -70,6 +70,8 @@ Blender에서 `Madoka.blend`를 연 뒤 이 스크립트를 실행하고 저장�
 blender -b --factory-startup --python Tools/Soulgem/Assets/Player/sayaka-miki/author_import.py
 blender -b --factory-startup --python-exit-code 1 --python Tools/Soulgem/Assets/Player/sayaka-miki/verify_import.py
 ```
+실제 단계는 Mami와 공유하는 `Assets/Player/idgeyoga_import.py`에 있고(같은 제작자·같은 exporter), 캐릭터 폴더의
+`author_import.py`는 이름·클립 접두사·키·경로(`ImportSpec`)만 정합니다. `verify_import.py`도 같은 모듈의 `verify()`를 부릅니다.
 이 export에는 그대로 쿠킹할 수 없는 문제가 세 가지 있어 스크립트가 고칩니다.
 - **모든 클립 0번 프레임의 bind 리셋 키**: 실제 첫 포즈는 0.96프레임(1/25초)이라 그 앞의 키를 지우고 0부터 시작하게 당깁니다.
 - **두 개의 레스트 포즈**: 스킨의 bind(IBM, T-포즈)와 노드 TRS(달리기 한 프레임)가 엉덩이에서 ~1000 유닛 어긋나고, 임포터는 그 차이를
@@ -81,6 +83,37 @@ blender -b --factory-startup --python-exit-code 1 --python Tools/Soulgem/Assets/
 `verify_import.py`는 41개 클립 × 5포즈의 변형된 정점을 임포터 원본과 비교해 리그 재구성이 결과를 바꾸지 않았음을 확인합니다(키의 0.002% 이내).
 본 59개, 클립 41개(`S_Idle`, `S_Walk`, `S_Dash`, `S_Attack01~05`, `S_Guard`, `S_Damage` …, 모두 제자리 동작), 뒤집힌 삼각형 0개(strict 통과).
 재질 3개는 원래 텍스처 아틀라스(`sayaka-miki/textures/`)라 지금은 텍스처 평균색 한 가지씩만 나옵니다(런타임 텍스처 지원 전까지).
+
+## 세 번째 플레이어: Mami (`Assets/Player/mami-tomoe`)
+원본은 Sketchfab glTF `mami-tomoe/source/mami_tomoe.glb`("Mami Tomoe - 3D Model", idgeyoga, **CC-BY-4.0** — 배포 시 크레딧 표기 필요).
+Sayaka와 같은 exporter라 같은 세 가지 문제를 `idgeyoga_import.py`가 똑같이 고칩니다. 임포트 → 검증 → 게임 클립 순서:
+```
+blender -b --factory-startup --python Tools/Soulgem/Assets/Player/mami-tomoe/author_import.py
+blender -b --factory-startup --python-exit-code 1 --python Tools/Soulgem/Assets/Player/mami-tomoe/verify_import.py
+blender -b --factory-startup Tools/Soulgem/Assets/Player/mami-tomoe/source/Mami.blend --python Tools/Soulgem/Assets/Player/mami-tomoe/author_clips.py
+```
+크기는 `Mami_Idle`로 서 있을 때 1.72 m, 발 중심이 원점(`--pivot object --forward=-Y`). 본 58개, 임포트 클립 42개(`Mami_*`), 검증 42클립 × 5포즈 OK.
+`author_clips.py`가 쿠킹되는 `mami_idle / mami_walk / mami_run / mami_jump / mami_attack`을 만듭니다(Sayaka와 같은 방식: 걷기·달리기는
+디딘 발 속도를 `kWalkSpeed`/`kMoveSpeed`에 맞춰 재생 속도 조정). Mami는 지금 Lightning Swordsman 베기를 맨손으로 씁니다(머스킷은 소환물이라
+모델에 없음): `mami_attack`은 `Mami_Attack01`을 오른손 첫 휘두르기의 최고 속도가 `LightningSwordsman::kImpactSeconds`(0.30 s)에
+오도록 빠르게(≈×1.95, 0.875 s) 재생한 것입니다. 원본 메시에 뒤집힌 삼각형 2개(6955개 중)가 있어 strict 검사 대신 구조 검사만 합니다.
+게임에서 `M` = Mami, `3` = Madoka → Sayaka → Mami 순환.
+
+### Mami의 리본과 리본 막대 (`Assets/ribbon`, `Assets/stick`)
+리본 이동(`Client/src/Gameplay/RibbonGrapple`, 규칙은 `Common/Game/Ribbon.h`)에 쓰는 소품 두 개를 헤드리스 Blender로 만듭니다.
+```
+blender -b --factory-startup --python Tools/Soulgem/Assets/ribbon/author_ribbon.py -- --out Tools/Soulgem/Assets/ribbon/source/Ribbon.blend [--preview <png>]
+blender -b --factory-startup --python Tools/Soulgem/Assets/stick/author_stick.py -- --out Tools/Soulgem/Assets/stick/source/Stick.blend [--preview <png>]
+```
+| 오브젝트 | 내용 |
+|---|---|
+| `RibbonBand` | 노란색(#FFC82E) 띠, 원점에서 엔진 +Z로 길이 1 m, 폭 0.09, 두 번 꼬임. 게임에서 손 → 리본 끝까지 Z로 늘려 그림 |
+| `RibbonCoil` | 막대에 감긴 노란 나선(3.5바퀴, 높이 0.42, 안쪽 반지름 0.054), 원점 중심. 감길 때 Y 스케일 + 회전으로 "감기는" 연출 |
+| `Stick` | 검은(#141416) 얇은 원통, 반지름 0.05, 높이 4 m, 발이 원점. 단단하지 않음(충돌 없음) |
+
+셋 다 strict 검사를 통과합니다. Mami 클립에는 `mami_ribbon_throw`(`Mami_SupportAttack` 0.076–0.976 s, 오른팔 내뻗기가 0.30 s,
+one-shot)와 `mami_ribbon_fly`(`Mami_Fall` → `Mami_Jump` 포즈 왕복 루프)가 추가됐습니다. 막대 위치는 맵 데이터
+(`Maps/TestMap.h`의 `kTestSticks`)이고, 지금은 Test 맵에만 4개 있습니다.
 
 ### Sayaka의 사브르 (`Assets/sabre`)
 `sabre/author_sabre.py`가 헤드리스 Blender로 `sabre/source/Sabre.blend`(오브젝트 `Sabre` 하나)를 만듭니다. Sayaka.blend와 분리된 소품이라
@@ -152,8 +185,8 @@ Madoka가 오르며 들어가는 문)과 Test 맵 스폰 5 m 뒤(`MapDefinition:
 기둥 두 개는 맵 벽(`PortalPillars`)이라 서버·클라 모두 통과할 수 없고, 개구부로만 드나듭니다. `= PortalTuning` 숫자는 `Portal.h`와 함께 바꿔야 합니다.
 
 화살이 토치에 닿으면 불이 붙는 판정은 `Common/Game/TorchPuzzle.h`(서버·클라 공용)이고, 서버는 `S2C_TorchLit`으로 결과와 전체 점화 마스크를 보냅니다.
-배치(토치 위치, 계단 위치·방향·출구 패드)와 충돌 상자는 `Maps/DungeonTest2/author_rooms.py`가 레이아웃 헤더로 같이 생성합니다.
-`= TorchTuning`, `= author_rooms` 표시가 붙은 숫자는 두 곳에 있으니 함께 바꿔야 합니다.
+배치(토치 위치, 계단 위치·방향·출구 패드)와 충돌 상자는 `Maps/DungeonTest2/author_test2.py`가 레이아웃 헤더로 같이 생성합니다.
+`= TorchTuning`, `= author_test2` 표시가 붙은 숫자는 두 곳에 있으니 함께 바꿔야 합니다.
 ```
 blender -b --factory-startup --python Tools/Soulgem/Assets/dungeon/author_torch.py -- --out Tools/Soulgem/Assets/dungeon/source/Torch.blend
 blender -b --factory-startup --python Tools/Soulgem/Assets/dungeon/author_upstair.py -- --out Tools/Soulgem/Assets/dungeon/source/Upstair.blend
@@ -181,15 +214,22 @@ blender -b --factory-startup --python Tools/Soulgem/Assets/monster1/author_monst
 | 맵 | 내용 |
 |---|---|
 | `Test` | 기존 폐허 도시 아레나(구 `map-ruined-city/RuinedCity.blend`). 적 6 + Walpurgis 보스, 벽 없음. 기본 시작 맵 |
-| `DungeonTest2` | `Test` 복제본 + T자로 붙은 밀폐된 방 4개(`DT_Rooms` 컬렉션), 적 없음. 가운데 `Start`(원점, 남쪽 벽에 출구 계단 → `Test`), 위·왼쪽·오른쪽 `North`/`West`/`East`에 퍼즐 토치 하나씩. 벽은 이동과 화살을 모두 막음 |
+| `DungeonTest2` | `Test` 복제본 + 밀폐된 3×3 그리드의 방 7개(`DT_Rooms` 컬렉션), 적 없음. 원점 = 3행 2열 `South`(남쪽 벽의 계단 구멍으로 `DungeonTest3`에서 올라와 도착), 양옆 `SouthW`/`SouthE`에 토치. 2행 2열 `Hall`은 9 m 벽의 2층 구조: 가운데 4 m 높이 2층 블록 위에 리본 막대와 그 앞의 출구 포털(→ `Test`, 토치 4개 점화 시 개방). 양옆 `West`/`East`의 토치는 1행 2열 `Gallery`의 다트 미니게임(마미 머스킷 전용, 움직이는 다트 5개)을 클리어해야 나타남. 벽은 이동과 화살을 모두 막음 |
+| `DungeonTest3` | `Test` 복제본 + 2층 구조의 밀폐된 홀(`DT_Rooms`), 적 없음. 1층 원점에서 시작, 동쪽의 3 m 높이 2층(점프로 못 오름)에는 마미 리본 막대와 처음부터 열린 출구 계단(→ `DungeonTest2`) |
 
-게임 중 숫자키 `1` = Test, `2` = DungeonTest2.
+게임 중 숫자키 `1` = Test, `2` = DungeonTest2, `4` = DungeonTest3.
 
-`DungeonTest2`의 방은 `Maps/DungeonTest2/author_rooms.py`가 만듭니다. 이 스크립트가 레이아웃의 유일한 원본으로,
+`DungeonTest2`의 방은 `Maps/DungeonTest2/author_test2.py`가 만듭니다. 이 스크립트가 레이아웃의 유일한 원본으로,
 `DungeonTest2.blend`의 `DT_Rooms`와 충돌용 C++ 표 `Common/include/Common/Game/Maps/DungeonTest2Layout.h`를 같은 숫자로 함께 생성합니다.
 방을 바꾸려면 스크립트 상단 숫자를 고치고 다시 실행하세요(생성된 헤더는 직접 고치지 않음):
 ```
-blender -b --factory-startup Maps/DungeonTest2/source/DungeonTest2.blend --python Maps/DungeonTest2/author_rooms.py
+blender -b --factory-startup Maps/DungeonTest2/source/DungeonTest2.blend --python Maps/DungeonTest2/author_test2.py
 ```
 방은 `CELL`(14 m) 격자 위에 놓이고(`ROOMS` 표: 이름, 칸, 바닥색, 토치 여부), 두 방이 맞닿은 벽에는 `DOOR_WIDTH`(3 m) 문이
-자동으로 뚫리며 바깥 벽은 막힙니다. 끝에 `-- --preview <png>`를 붙이면 토치·계단·시작 위치까지 그린 위에서 본 평면도를 렌더합니다.
+자동으로 뚫리며(`DOOR_OFFSETS`로 벽 가운데에서 비킬 수 있음) 바깥 벽은 막힙니다. 끝에 `-- --preview <png>`를 붙이면
+토치·계단·시작 위치까지 그린 위에서 본 평면도를 렌더합니다. `South` 방의 계단 구멍(`WELL_*`)은 같은 스크립트가 만들고, 배경 지면
+(`RC_Ground`, `RC_Rubble`)은 `DT_Cutters` 컬렉션의 상자로 Boolean 모디파이어가 뚫습니다(쿠커가 평가된 메시를 읽으므로 원본 지면은 그대로).
+
+`DungeonTest3`은 `Maps/DungeonTest3/author_test3.py`가 같은 방식으로 `DT_Rooms`와 `DungeonTest3Layout.h`를 생성합니다
+(홀 크기, 2층 위치·높이, 막대·계단 위치가 스크립트 상단 상수). 두 스크립트의 공용 도우미는 `Maps/maps_kit.py`.
+2층은 그 자체가 벽 상자 하나로, 윗면 위에 선 플레이어에게는 바닥이 됩니다(`game::GroundHeight`).

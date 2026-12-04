@@ -36,16 +36,67 @@ namespace
 void MapTransitionCutscene::Start(const game::StairSpot& stair, const math::Vec3& feet) noexcept
 {
     m_stair = stair;
+    m_leave = Leave::Stair;
+    m_exitMap = stair.exitMap;
     m_start = feet;
     m_times = game::StairClimbTimesFrom(stair, feet);
     m_phase = Phase::Playing;
     m_time = 0.0f;
     m_steppedThrough = false;
+    m_arrived = false;
+}
+
+void MapTransitionCutscene::Start(const game::ExitGateSpot& gate, const math::Vec3& feet) noexcept
+{
+    m_exitGate = gate;
+    m_leave = Leave::Gate;
+    m_exitMap = gate.exitMap;
+    m_start = feet;
+    m_entrySeconds = game::GateEntrySeconds(gate, feet);
+    m_phase = Phase::Playing;
+    m_time = 0.0f;
+    m_steppedThrough = false;
+    m_arrived = false;
+}
+
+game::StairClimbPose MapTransitionCutscene::LeavePose(float seconds) const noexcept
+{
+    return m_leave == Leave::Gate ? game::EvaluateGateEntry(m_exitGate, m_start, seconds)
+                                  : game::EvaluateStairClimb(m_stair, m_start, seconds);
 }
 
 void MapTransitionCutscene::StartArrival(const game::PortalSpot& portal) noexcept
 {
     m_portal = portal;
+    m_arrival = Arrival::Gate;
+    BeginArrival();
+}
+
+void MapTransitionCutscene::StartArrival(const game::StairwellSpot& stairwell) noexcept
+{
+    m_stairwell = stairwell;
+    m_arrival = Arrival::Stairwell;
+    BeginArrival();
+}
+
+bool MapTransitionCutscene::StartMapArrival(const game::MapDefinition& map) noexcept
+{
+    if (!map.stairwells.empty())
+    {
+        StartArrival(map.stairwells.front());
+        return true;
+    }
+    if (!map.portals.empty())
+    {
+        StartArrival(map.portals.front());
+        return true;
+    }
+    return false;
+}
+
+void MapTransitionCutscene::BeginArrival() noexcept
+{
+    m_arrived = true;
     m_phase = Phase::Arrival;
     m_time = 0.0f;
     m_steppedThrough = false;
@@ -78,8 +129,8 @@ void MapTransitionCutscene::Tick(float dt) noexcept
         }
         break;
     case Phase::Arrival:
-        m_steppedThrough = before < VeilCrossSeconds() && m_time >= VeilCrossSeconds();
-        if (m_time >= game::PortalTuning::ArrivalSeconds())
+        m_steppedThrough = m_arrival == Arrival::Gate && before < VeilCrossSeconds() && m_time >= VeilCrossSeconds();
+        if (m_time >= ArrivalSeconds())
         {
             m_phase = Phase::Outro;
             m_time = 0.0f;
@@ -97,48 +148,103 @@ void MapTransitionCutscene::Tick(float dt) noexcept
     }
 }
 
+bool MapTransitionCutscene::SkipArrival() noexcept
+{
+    if (m_phase != Phase::Arrival && m_phase != Phase::Outro)
+    {
+        return false;
+    }
+    m_phase = Phase::Idle;
+    m_time = 0.0f;
+    m_steppedThrough = false;
+    return true;
+}
+
+game::StairClimbPose MapTransitionCutscene::ArrivalEndPose() const noexcept
+{
+    return ArrivalPose(ArrivalSeconds());
+}
+
+CutsceneCamera MapTransitionCutscene::ArrivalEndCamera() const noexcept
+{
+    return {ArrivalYaw(), kGameplayPitch, kGameplayDistance, 50.0f};
+}
+
+float MapTransitionCutscene::ArrivalSeconds() const noexcept
+{
+    return m_arrival == Arrival::Gate ? game::PortalTuning::ArrivalSeconds() : game::StairwellTuning::ArrivalSeconds();
+}
+
+game::StairClimbPose MapTransitionCutscene::ArrivalPose(float seconds) const noexcept
+{
+    return m_arrival == Arrival::Gate ? game::EvaluatePortalArrival(m_portal, seconds)
+                                      : game::EvaluateStairwellArrival(m_stairwell, seconds);
+}
+
+float MapTransitionCutscene::ArrivalYaw() const noexcept
+{
+    return m_arrival == Arrival::Gate ? m_portal.yaw : m_stairwell.yaw;
+}
+
+float MapTransitionCutscene::ArrivalPitch() const noexcept
+{
+    return m_arrival == Arrival::Gate ? kArrivalPitch : kStairwellPitch;
+}
+
 game::StairClimbPose MapTransitionCutscene::Pose() const noexcept
 {
     switch (m_phase)
     {
     case Phase::Arrival:
-        return game::EvaluatePortalArrival(m_portal, m_time);
+        return ArrivalPose(m_time);
     case Phase::Outro:
-        return game::EvaluatePortalArrival(m_portal, game::PortalTuning::ArrivalSeconds() + m_time);
+        return ArrivalPose(ArrivalSeconds() + m_time);
+    case Phase::Idle:
+        if (m_arrived)
+        {
+            // The tick the outro ends on (CutsceneTick reads the pose after Tick): she stays where the arrival left her.
+            return ArrivalPose(ArrivalSeconds() + kOutroSeconds);
+        }
+        return LeavePose(m_time);
     case Phase::Black:
-        return game::EvaluateStairClimb(m_stair, m_start, m_time + FadeOutStart() + kFadeOutSeconds);
+        return LeavePose(m_time + FadeOutStart() + kFadeOutSeconds);
     default:
-        return game::EvaluateStairClimb(m_stair, m_start, m_time);
+        return LeavePose(m_time);
     }
 }
 
 CutsceneCamera MapTransitionCutscene::Camera() const noexcept
 {
-    // Facing her: looking back along the gate's opening, a little off to her left.
-    const float arrivalYaw = m_portal.yaw + math::kPi - kArrivalYawOffset;
+    // Facing her: looking back along the gate's opening (or down the stairwell's steps), a little off to her left.
+    const float facing = ArrivalYaw();
+    const float arrivalYaw = facing + math::kPi - kArrivalYawOffset;
+    const float arrivalPitch = ArrivalPitch();
     switch (m_phase)
     {
     case Phase::Arrival:
         // Already there when the picture appears (the snap happens in the dark): follow her exactly.
-        return {arrivalYaw, kArrivalPitch, kArrivalDistance, 50.0f};
+        return {arrivalYaw, arrivalPitch, kArrivalDistance, 50.0f};
     case Phase::Outro:
     {
         // Round her left side to behind her, out to the usual distance: the path is eased here, main follows it.
         const float u = SmoothStep(m_time / kOutroSeconds);
-        const float yaw = arrivalYaw + AngleDelta(arrivalYaw, m_portal.yaw) * u;
-        return {yaw, kArrivalPitch + (kGameplayPitch - kArrivalPitch) * u,
+        const float yaw = arrivalYaw + AngleDelta(arrivalYaw, facing) * u;
+        return {yaw, arrivalPitch + (kGameplayPitch - arrivalPitch) * u,
                 kArrivalDistance + (kGameplayDistance - kArrivalDistance) * u, 50.0f};
     }
     default:
+        if (m_leave == Leave::Gate)
+        {
+            return {LeavePose(0.0f).yaw, kGatePitch, kGateDistance, kCameraRate};
+        }
         return {m_stair.yaw + kCameraYawOffset, kCameraPitch, kCameraDistance, kCameraRate};
     }
 }
 
-void MapTransitionCutscene::OnMapSwitched(std::span<const game::PortalSpot> portals) noexcept
+void MapTransitionCutscene::OnMapSwitched(const game::MapDefinition& map) noexcept
 {
-    if (!portals.empty())
+    if (StartMapArrival(map))
     {
-        StartArrival(portals.front());
         return;
     }
     m_phase = Phase::FadeIn;
@@ -147,6 +253,10 @@ void MapTransitionCutscene::OnMapSwitched(std::span<const game::PortalSpot> port
 
 float MapTransitionCutscene::FadeOutStart() const noexcept
 {
+    if (m_leave == Leave::Gate)
+    {
+        return kGateFadeAt * m_entrySeconds;
+    }
     return m_times.approach + kFadeOutAtClimb * m_times.climb;
 }
 
@@ -158,7 +268,7 @@ float MapTransitionCutscene::VeilCrossSeconds() const noexcept
 
 float MapTransitionCutscene::VeilFlare() const noexcept
 {
-    if (m_phase != Phase::Arrival)
+    if (m_phase != Phase::Arrival || m_arrival != Arrival::Gate)
     {
         return 0.0f;
     }
